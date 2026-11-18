@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.4
+
+### Fixed
+
+* Fixed undefined behavior reported by Miri Tree Borrows during suffix-array
+  recursion ([#6](https://github.com/henriksson-lab/libsais-rs/issues/6)). The
+  recursive text and workspace now use disjoint mutable slices, and recursive
+  calls preserve the validity of pointers into the shared local bucket buffer.
+* Added a regression test using the reported input with three workspace sizes.
+  It passes Miri Tree Borrows and matches a reference suffix sort.
+
+No public API changes.
+
 ## 0.2.3
 
 No public API change. Every `pub` item, and every signature, is as in 0.2.2:

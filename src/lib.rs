@@ -11869,8 +11869,11 @@ fn libsais_main_32s_recursion(
     fs: SaSint,
     threads: SaSint,
     thread_state: &mut [ThreadState],
-    _local_buffer: &mut [SaSint],
+    local_buffer_ptr: *mut SaSint,
 ) -> SaSint {
+    // Keep a single raw-pointer provenance for the shared local buffer across
+    // recursion. Reborrowing it as &mut would invalidate the parent's retained
+    // buckets_ptr when a deeper call writes to the buffer.
     let fs = fs.min(SAINT_MAX - n);
     let local_buffer_size = SaSint::try_from(LIBSAIS_LOCAL_BUFFER_SIZE).expect("fits");
     let n_usize = usize::try_from(n).expect("n must be non-negative");
@@ -11889,7 +11892,7 @@ fn libsais_main_32s_recursion(
         let use_local_buffer = local_buffer_size > fs;
         let mut bucket_free_space = SaSint::from(use_local_buffer);
         let buckets_ptr = if use_local_buffer {
-            _local_buffer.as_mut_ptr()
+            local_buffer_ptr
         } else {
             unsafe {
                 let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
@@ -12025,7 +12028,7 @@ fn libsais_main_32s_recursion(
                     recursive_fs,
                     threads,
                     thread_state,
-                    _local_buffer,
+                    local_buffer_ptr,
                 ) != 0
                 {
                     return -2;
@@ -12093,7 +12096,7 @@ fn libsais_main_32s_recursion(
         let use_local_buffer = local_buffer_size > fs;
         let mut bucket_free_space = SaSint::from(use_local_buffer);
         let buckets_ptr = if use_local_buffer {
-            _local_buffer.as_mut_ptr()
+            local_buffer_ptr
         } else {
             unsafe {
                 let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
@@ -12178,7 +12181,7 @@ fn libsais_main_32s_recursion(
                     fs + n - 2 * m + f,
                     threads,
                     thread_state,
-                    _local_buffer,
+                    local_buffer_ptr,
                 ) != 0
                 {
                     return -2;
@@ -12237,7 +12240,7 @@ fn libsais_main_32s_recursion(
         let use_local_buffer = local_buffer_size > fs;
         let mut bucket_free_space = SaSint::from(use_local_buffer);
         let buckets_ptr = if use_local_buffer {
-            _local_buffer.as_mut_ptr()
+            local_buffer_ptr
         } else {
             unsafe {
                 let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
@@ -12329,7 +12332,7 @@ fn libsais_main_32s_recursion(
                     fs + n - 2 * m + f,
                     threads,
                     thread_state,
-                    _local_buffer,
+                    local_buffer_ptr,
                 ) != 0
                 {
                     return -2;
@@ -12471,7 +12474,7 @@ fn libsais_main_32s_recursion(
                     fs + n - 2 * m + f,
                     threads,
                     thread_state,
-                    _local_buffer,
+                    local_buffer_ptr,
                 ) != 0
                 {
                     return -2;
@@ -12551,7 +12554,7 @@ fn libsais_main_32s_entry(
         fs,
         threads,
         thread_state,
-        &mut local_buffer[LIBSAIS_LOCAL_BUFFER_SIZE..],
+        local_buffer[LIBSAIS_LOCAL_BUFFER_SIZE..].as_mut_ptr(),
     )
 }
 
@@ -12631,14 +12634,13 @@ fn libsais_main_8u(
 
             let index = {
                 let _g = crate::profile::scope(crate::profile::Phase::Recursion);
+                // The recursive workspace ends where its input begins:
+                // m + recursive_fs == recursive_text_start. Keep the two
+                // mutable slices disjoint, including their unused capacity.
+                let (recursive_sa, recursive_text) = sa.split_at_mut(recursive_text_start);
                 libsais_main_32s_entry(
-                    unsafe {
-                        std::slice::from_raw_parts_mut(
-                            sa[recursive_text_start..].as_mut_ptr(),
-                            m_usize,
-                        )
-                    },
-                    sa,
+                    &mut recursive_text[..m_usize],
+                    recursive_sa,
                     m,
                     names,
                     recursive_fs,
@@ -21101,6 +21103,26 @@ mod tests {
 /// runnable on a machine with no C toolchain.
 #[cfg(test)]
 mod omp_scaling_tests {
+    #[test]
+    fn libsais_recursive_workspace_is_disjoint_from_text() {
+        // Issue #6: recursion used overlapping mutable slices for the reduced
+        // text and suffix-array workspace, which Miri's Tree Borrows rejects.
+        let text = [
+            2, 53, 245, 195, 38, 139, 18, 22, 2, 53, 245, 195, 38, 139, 18, 23, 17, 33, 42, 226,
+            20, 70, 43, 34, 81, 48, 143, 213, 226, 20, 70, 43, 34, 81, 48, 143, 213, 136, 23, 17,
+            33, 42, 226, 20, 70, 43, 34, 81, 48, 143, 213, 226, 20, 70, 43, 34, 81, 48, 143, 213,
+            136, 163, 0, 76, 9, 136, 163, 0, 49, 9, 5, 75, 239,
+        ];
+        let mut expected: Vec<i32> = (0..text.len() as i32).collect();
+        expected.sort_by(|&l, &r| text[l as usize..].cmp(&text[r as usize..]));
+
+        for fs in [0, 22, 256] {
+            let mut sa = vec![0; text.len() + fs];
+            assert_eq!(crate::libsais(&text, &mut sa, fs as i32, None), 0);
+            assert_eq!(&sa[..text.len()], expected.as_slice(), "fs={fs}");
+        }
+    }
+
     /// Repetitive small-alphabet text: the case libsais is built for, and the
     /// case where a mismerged per-thread bucket actually shows up.
     fn dna_like(n: usize, seed: u64) -> Vec<u8> {

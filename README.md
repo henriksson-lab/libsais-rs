@@ -4,6 +4,7 @@
 
 This crate currently tracks upstream `libsais` version `2.10.4`. 
 
+* 2026-11-18: 0.2.4 fixes mutable aliasing during suffix-array recursion reported by Miri Tree Borrows ([#6](https://github.com/henriksson-lab/libsais-rs/issues/6)).
 * 2026-08-01: Added CI
 * 2026-05-17: parallelization audit, work on 64bit. Appears to be functional
 * 2026-05-15: Feature complete and seemingly tested
