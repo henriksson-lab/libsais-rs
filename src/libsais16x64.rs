@@ -209,26 +209,21 @@ fn place_cached_suffixes(
     }
 }
 
-fn compact_and_place_cached_suffixes(
-    sa: &mut [SaSint],
-    cache: &mut [ThreadCache],
-    block_start: SaSint,
-    block_size: SaSint,
-) {
-    let start = usize::try_from(block_start).expect("block_start must be non-negative");
-    let len = usize::try_from(block_size).expect("block_size must be non-negative");
-    let read_start = if cache.len() >= start + len { start } else { 0 };
-    let read_end = read_start + len;
-
-    let mut write = read_start;
-    for read in read_start..read_end {
+// SAFETY requirement: nonnegative symbols name in-bounds slots that no
+// other worker accesses during this call.
+unsafe fn compact_and_place_cached_suffixes(sa: *mut SaSint, cache: &mut [ThreadCache]) {
+    let mut write = 0;
+    for read in 0..cache.len() {
         let entry = cache[read];
         if entry.symbol >= 0 {
-            cache[write] = entry;
+            // SAFETY: write never advances past read, and the caller owns the destination.
+            unsafe {
+                *cache.get_unchecked_mut(write) = entry;
+                *sa.add(entry.symbol as usize) = entry.index;
+            }
             write += 1;
         }
     }
-    place_cached_suffixes(sa, cache, block_start, (write - read_start) as SaSint);
 }
 
 fn count_negative_marked_suffixes(
@@ -2327,22 +2322,27 @@ fn radix_sort_set_markers_32s_6k_omp(
     {
         let sa_ptr = SyncMutPtr::new(sa);
         for_each_thread(threads_usize, |thread| {
-                let start = thread * stride;
-                let end = if thread + 1 == threads_usize {
-                    last
-                } else {
-                    start + stride
-                };
-                if end > start {
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    radix_sort_set_markers_32s_6k(
-                        sa,
-                        induction_bucket,
-                        start as SaSint,
-                        (end - start) as SaSint,
-                    );
+            let start = thread * stride;
+            let end = if thread + 1 == threads_usize {
+                last
+            } else {
+                start + stride
+            };
+            let mut start = start;
+            while start > 0 && start < end && induction_bucket[start] == induction_bucket[start - 1]
+            {
+                start += 1;
+            }
+            for bucket in start..end {
+                let slot = induction_bucket[bucket] as usize;
+                // SAFETY: ordered bucket starts can repeat only in contiguous runs.
+                // The worker containing the first occurrence owns that destination.
+                unsafe {
+                    let value = sa_ptr.read(slot);
+                    sa_ptr.write(slot, value | SAINT_MIN);
                 }
-            });
+            }
+        });
     }
 }
 
@@ -2368,22 +2368,29 @@ fn radix_sort_set_markers_32s_4k_omp(
     {
         let sa_ptr = SyncMutPtr::new(sa);
         for_each_thread(threads_usize, |thread| {
-                let start = thread * stride;
-                let end = if thread + 1 == threads_usize {
-                    last
-                } else {
-                    start + stride
-                };
-                if end > start {
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    radix_sort_set_markers_32s_4k(
-                        sa,
-                        induction_bucket,
-                        start as SaSint,
-                        (end - start) as SaSint,
-                    );
+            let start = thread * stride;
+            let end = if thread + 1 == threads_usize {
+                last
+            } else {
+                start + stride
+            };
+            let mut start = start;
+            while start > 0
+                && start < end
+                && induction_bucket[2 * start] == induction_bucket[2 * (start - 1)]
+            {
+                start += 1;
+            }
+            for bucket in start..end {
+                let slot = induction_bucket[2 * bucket] as usize;
+                // SAFETY: ordered bucket starts can repeat only in contiguous runs.
+                // The worker containing the first occurrence owns that destination.
+                unsafe {
+                    let value = sa_ptr.read(slot);
+                    sa_ptr.write(slot, value | SUFFIX_GROUP_MARKER);
                 }
-            });
+            }
+        });
     }
 }
 
@@ -2430,50 +2437,58 @@ fn partial_sorting_shift_markers_32s_6k_omp(
     let buckets_ref: &[SaSint] = buckets;
     let temp_bucket_ref: &[SaSint] = temp_bucket;
     for_each_thread(thread_count, |t| {
-            let mut c = k_usize as isize - 1 - t as isize;
-            let sa = unsafe { sa_ptr.as_slice() };
-            while c >= 1 {
-                let c_usize = c as usize;
-                let mut i = buckets_ref[buckets_index4(c_usize, 0)] - 1;
-                let mut j = temp_bucket_ref[buckets_index2(c_usize - 1, 0)] + 3;
-                let mut s = SAINT_MIN;
+        let mut c = k_usize as isize - 1 - t as isize;
 
-                while i >= j {
-                    let p0 = sa[i as usize];
-                    let q0 = (p0 & SAINT_MIN) ^ s;
-                    s ^= q0;
-                    sa[i as usize] = p0 ^ q0;
-
-                    let p1 = sa[(i - 1) as usize];
-                    let q1 = (p1 & SAINT_MIN) ^ s;
-                    s ^= q1;
-                    sa[(i - 1) as usize] = p1 ^ q1;
-
-                    let p2 = sa[(i - 2) as usize];
-                    let q2 = (p2 & SAINT_MIN) ^ s;
-                    s ^= q2;
-                    sa[(i - 2) as usize] = p2 ^ q2;
-
-                    let p3 = sa[(i - 3) as usize];
-                    let q3 = (p3 & SAINT_MIN) ^ s;
-                    s ^= q3;
-                    sa[(i - 3) as usize] = p3 ^ q3;
-
-                    i -= 4;
-                }
-
-                j -= 3;
-                while i >= j {
-                    let p = sa[i as usize];
-                    let q = (p & SAINT_MIN) ^ s;
-                    s ^= q;
-                    sa[i as usize] = p ^ q;
-                    i -= 1;
-                }
-
-                c -= thread_count as isize;
+        while c >= 1 {
+            let c_usize = c as usize;
+            let end = (buckets_ref[buckets_index4(c_usize, 0)]) as usize;
+            let start = (temp_bucket_ref[buckets_index2(c_usize - 1, 0)]) as usize;
+            if end <= start {
+                c -= thread_count as isize * 1;
+                continue;
             }
-        });
+            // SAFETY: bucket intervals for distinct symbols are disjoint.
+            let sa = unsafe { sa_ptr.slice_mut(start..end) };
+            let mut i = (end - start) as isize - 1;
+            let mut j = 3;
+            let mut s = SAINT_MIN;
+
+            while i >= j {
+                let p0 = sa[i as usize];
+                let q0 = (p0 & SAINT_MIN) ^ s;
+                s ^= q0;
+                sa[i as usize] = p0 ^ q0;
+
+                let p1 = sa[(i - 1) as usize];
+                let q1 = (p1 & SAINT_MIN) ^ s;
+                s ^= q1;
+                sa[(i - 1) as usize] = p1 ^ q1;
+
+                let p2 = sa[(i - 2) as usize];
+                let q2 = (p2 & SAINT_MIN) ^ s;
+                s ^= q2;
+                sa[(i - 2) as usize] = p2 ^ q2;
+
+                let p3 = sa[(i - 3) as usize];
+                let q3 = (p3 & SAINT_MIN) ^ s;
+                s ^= q3;
+                sa[(i - 3) as usize] = p3 ^ q3;
+
+                i -= 4;
+            }
+
+            j -= 3;
+            while i >= j {
+                let p = sa[i as usize];
+                let q = (p & SAINT_MIN) ^ s;
+                s ^= q;
+                sa[i as usize] = p ^ q;
+                i -= 1;
+            }
+
+            c -= thread_count as isize;
+        }
+    });
 }
 
 fn partial_sorting_shift_markers_32s_4k(sa: &mut [SaSint], n: SaSint) {
@@ -4566,26 +4581,25 @@ fn partial_sorting_scan_left_to_right_32s_6k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let mut omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
-                    if omp_block_size == 0 {
-                        omp_block_size = block_size_usize - (omp_block_start - block_start_usize);
-                    }
-                    let cache = unsafe { cache_ptr.as_slice() };
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    partial_sorting_scan_left_to_right_32s_6k_block_gather(
-                        t_ro,
-                        sa,
-                        &mut cache[omp_thread_num * omp_block_stride
-                            ..omp_thread_num * omp_block_stride + omp_block_size],
-                        omp_block_start as SaSint,
-                        omp_block_size as SaSint,
-                    );
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
+
+            let cache_start = omp_thread_num * omp_block_stride;
+            // SAFETY: each gather worker has separate SA and cache ranges.
+            let sa = unsafe { sa_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size) };
+            let cache = unsafe { cache_ptr.slice_mut(cache_start..cache_start + omp_block_size) };
+            partial_sorting_scan_left_to_right_32s_6k_block_gather(
+                t_ro,
+                sa,
+                cache,
+                0,
+                omp_block_size as SaSint,
+            );
+        });
     }
 
     let d = partial_sorting_scan_left_to_right_32s_6k_block_sort(
@@ -4639,26 +4653,25 @@ fn partial_sorting_scan_left_to_right_32s_4k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let mut omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
-                    if omp_block_size == 0 {
-                        omp_block_size = block_size_usize - (omp_block_start - block_start_usize);
-                    }
-                    let cache = unsafe { cache_ptr.as_slice() };
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    partial_sorting_scan_left_to_right_32s_4k_block_gather(
-                        t_ro,
-                        sa,
-                        &mut cache[omp_thread_num * omp_block_stride
-                            ..omp_thread_num * omp_block_stride + omp_block_size],
-                        omp_block_start as SaSint,
-                        omp_block_size as SaSint,
-                    );
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
+
+            let cache_start = omp_thread_num * omp_block_stride;
+            // SAFETY: each gather worker has separate SA and cache ranges.
+            let sa = unsafe { sa_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size) };
+            let cache = unsafe { cache_ptr.slice_mut(cache_start..cache_start + omp_block_size) };
+            partial_sorting_scan_left_to_right_32s_4k_block_gather(
+                t_ro,
+                sa,
+                cache,
+                0,
+                omp_block_size as SaSint,
+            );
+        });
     }
 
     let cache = &mut cache[..block_size_usize];
@@ -4709,26 +4722,25 @@ fn partial_sorting_scan_left_to_right_32s_1k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let mut omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
-                    if omp_block_size == 0 {
-                        omp_block_size = block_size_usize - (omp_block_start - block_start_usize);
-                    }
-                    let cache = unsafe { cache_ptr.as_slice() };
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    partial_sorting_scan_left_to_right_32s_1k_block_gather(
-                        t_ro,
-                        sa,
-                        &mut cache[omp_thread_num * omp_block_stride
-                            ..omp_thread_num * omp_block_stride + omp_block_size],
-                        omp_block_start as SaSint,
-                        omp_block_size as SaSint,
-                    );
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
+
+            let cache_start = omp_thread_num * omp_block_stride;
+            // SAFETY: each gather worker has separate SA and cache ranges.
+            let sa = unsafe { sa_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size) };
+            let cache = unsafe { cache_ptr.slice_mut(cache_start..cache_start + omp_block_size) };
+            partial_sorting_scan_left_to_right_32s_1k_block_gather(
+                t_ro,
+                sa,
+                cache,
+                0,
+                omp_block_size as SaSint,
+            );
+        });
     }
 
     let cache = &mut cache[..block_size_usize];
@@ -4739,7 +4751,9 @@ fn partial_sorting_scan_left_to_right_32s_1k_block_omp(
         block_start,
         block_size,
     );
-    compact_and_place_cached_suffixes(sa, cache, block_start, block_size);
+    // SAFETY: the serial placement owns the suffix array, and block sort
+    // produces in-bounds destinations.
+    unsafe { compact_and_place_cached_suffixes(sa.as_mut_ptr(), cache) };
 }
 
 fn partial_sorting_scan_right_to_left_32s_6k_block_omp(
@@ -4779,26 +4793,25 @@ fn partial_sorting_scan_right_to_left_32s_6k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let mut omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
-                    if omp_block_size == 0 {
-                        omp_block_size = block_size_usize - (omp_block_start - block_start_usize);
-                    }
-                    let cache = unsafe { cache_ptr.as_slice() };
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    partial_sorting_scan_right_to_left_32s_6k_block_gather(
-                        t_ro,
-                        sa,
-                        &mut cache[omp_thread_num * omp_block_stride
-                            ..omp_thread_num * omp_block_stride + omp_block_size],
-                        omp_block_start as SaSint,
-                        omp_block_size as SaSint,
-                    );
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
+
+            let cache_start = omp_thread_num * omp_block_stride;
+            // SAFETY: each gather worker has separate SA and cache ranges.
+            let sa = unsafe { sa_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size) };
+            let cache = unsafe { cache_ptr.slice_mut(cache_start..cache_start + omp_block_size) };
+            partial_sorting_scan_right_to_left_32s_6k_block_gather(
+                t_ro,
+                sa,
+                cache,
+                0,
+                omp_block_size as SaSint,
+            );
+        });
     }
 
     d = partial_sorting_scan_right_to_left_32s_6k_block_sort(
@@ -4813,20 +4826,18 @@ fn partial_sorting_scan_right_to_left_32s_6k_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ro: &[ThreadCache] = cache;
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let mut omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let cache_start = omp_thread_num * omp_block_stride;
-                    if omp_block_size == 0 {
-                        omp_block_size = block_size_usize - cache_start;
-                    }
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    for entry in &cache_ro[cache_start..cache_start + omp_block_size] {
-                        sa[entry.symbol as usize] = entry.index;
-                    }
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let cache_start = omp_thread_num * omp_block_stride;
+
+            for entry in &cache_ro[cache_start..cache_start + omp_block_size] {
+                // SAFETY: block sorting assigns nonoverlapping destinations.
+                unsafe { sa_ptr.write(entry.symbol as usize, entry.index) };
+            }
+        });
     }
     d
 }
@@ -4870,26 +4881,25 @@ fn partial_sorting_scan_right_to_left_32s_4k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let mut omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
-                    if omp_block_size == 0 {
-                        omp_block_size = block_size_usize - (omp_block_start - block_start_usize);
-                    }
-                    let cache = unsafe { cache_ptr.as_slice() };
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    partial_sorting_scan_right_to_left_32s_4k_block_gather(
-                        t_ro,
-                        sa,
-                        &mut cache[omp_thread_num * omp_block_stride
-                            ..omp_thread_num * omp_block_stride + omp_block_size],
-                        omp_block_start as SaSint,
-                        omp_block_size as SaSint,
-                    );
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
+
+            let cache_start = omp_thread_num * omp_block_stride;
+            // SAFETY: each gather worker has separate SA and cache ranges.
+            let sa = unsafe { sa_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size) };
+            let cache = unsafe { cache_ptr.slice_mut(cache_start..cache_start + omp_block_size) };
+            partial_sorting_scan_right_to_left_32s_4k_block_gather(
+                t_ro,
+                sa,
+                cache,
+                0,
+                omp_block_size as SaSint,
+            );
+        });
     }
 
     d = partial_sorting_scan_right_to_left_32s_4k_block_sort(
@@ -4945,26 +4955,25 @@ fn partial_sorting_scan_right_to_left_32s_1k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let mut omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
-                    if omp_block_size == 0 {
-                        omp_block_size = block_size_usize - (omp_block_start - block_start_usize);
-                    }
-                    let cache = unsafe { cache_ptr.as_slice() };
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    partial_sorting_scan_right_to_left_32s_1k_block_gather(
-                        t_ro,
-                        sa,
-                        &mut cache[omp_thread_num * omp_block_stride
-                            ..omp_thread_num * omp_block_stride + omp_block_size],
-                        omp_block_start as SaSint,
-                        omp_block_size as SaSint,
-                    );
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
+
+            let cache_start = omp_thread_num * omp_block_stride;
+            // SAFETY: each gather worker has separate SA and cache ranges.
+            let sa = unsafe { sa_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size) };
+            let cache = unsafe { cache_ptr.slice_mut(cache_start..cache_start + omp_block_size) };
+            partial_sorting_scan_right_to_left_32s_1k_block_gather(
+                t_ro,
+                sa,
+                cache,
+                0,
+                omp_block_size as SaSint,
+            );
+        });
     }
 
     let cache = &mut cache[..block_size_usize];
@@ -4975,7 +4984,9 @@ fn partial_sorting_scan_right_to_left_32s_1k_block_omp(
         block_start,
         block_size,
     );
-    compact_and_place_cached_suffixes(sa, cache, block_start, block_size);
+    // SAFETY: the serial placement owns the suffix array, and block sort
+    // produces in-bounds destinations.
+    unsafe { compact_and_place_cached_suffixes(sa.as_mut_ptr(), cache) };
 }
 
 fn partial_sorting_gather_lms_suffixes_32s_4k(
@@ -5408,49 +5419,57 @@ fn partial_sorting_shift_markers_16u_omp(
     let sa_ptr = SyncMutPtr::new(sa);
     let buckets_ref: &[SaSint] = buckets;
     for_each_thread(thread_count, |t| {
-            let mut c = c_max - (t as isize * c_step);
-            let sa = unsafe { sa_ptr.as_slice() };
-            while c >= c_min {
-                let c_usize = c as usize;
-                let mut s = SAINT_MIN;
-                let mut i = buckets_ref[4 * ALPHABET_SIZE + c_usize] as isize - 1;
-                let mut j = buckets_ref[c_usize - buckets_index2(1, 0)] as isize + 3;
-                while i >= j {
-                    let p0 = sa[i as usize];
-                    let q0 = (p0 & SAINT_MIN) ^ s;
-                    s ^= q0;
-                    sa[i as usize] = p0 ^ q0;
+        let mut c = c_max - (t as isize * c_step);
 
-                    let p1 = sa[(i - 1) as usize];
-                    let q1 = (p1 & SAINT_MIN) ^ s;
-                    s ^= q1;
-                    sa[(i - 1) as usize] = p1 ^ q1;
-
-                    let p2 = sa[(i - 2) as usize];
-                    let q2 = (p2 & SAINT_MIN) ^ s;
-                    s ^= q2;
-                    sa[(i - 2) as usize] = p2 ^ q2;
-
-                    let p3 = sa[(i - 3) as usize];
-                    let q3 = (p3 & SAINT_MIN) ^ s;
-                    s ^= q3;
-                    sa[(i - 3) as usize] = p3 ^ q3;
-
-                    i -= 4;
-                }
-
-                j -= 3;
-                while i >= j {
-                    let p = sa[i as usize];
-                    let q = (p & SAINT_MIN) ^ s;
-                    s ^= q;
-                    sa[i as usize] = p ^ q;
-                    i -= 1;
-                }
-
-                c -= c_step * thread_count as isize;
+        while c >= c_min {
+            let c_usize = c as usize;
+            let mut s = SAINT_MIN;
+            let end = (buckets_ref[4 * ALPHABET_SIZE + c_usize] as isize) as usize;
+            let start = (buckets_ref[c_usize - buckets_index2(1, 0)] as isize) as usize;
+            if end <= start {
+                c -= thread_count as isize * c_step;
+                continue;
             }
-        });
+            // SAFETY: bucket intervals for distinct symbols are disjoint.
+            let sa = unsafe { sa_ptr.slice_mut(start..end) };
+            let mut i = (end - start) as isize - 1;
+            let mut j = 3;
+            while i >= j {
+                let p0 = sa[i as usize];
+                let q0 = (p0 & SAINT_MIN) ^ s;
+                s ^= q0;
+                sa[i as usize] = p0 ^ q0;
+
+                let p1 = sa[(i - 1) as usize];
+                let q1 = (p1 & SAINT_MIN) ^ s;
+                s ^= q1;
+                sa[(i - 1) as usize] = p1 ^ q1;
+
+                let p2 = sa[(i - 2) as usize];
+                let q2 = (p2 & SAINT_MIN) ^ s;
+                s ^= q2;
+                sa[(i - 2) as usize] = p2 ^ q2;
+
+                let p3 = sa[(i - 3) as usize];
+                let q3 = (p3 & SAINT_MIN) ^ s;
+                s ^= q3;
+                sa[(i - 3) as usize] = p3 ^ q3;
+
+                i -= 4;
+            }
+
+            j -= 3;
+            while i >= j {
+                let p = sa[i as usize];
+                let q = (p & SAINT_MIN) ^ s;
+                s ^= q;
+                sa[i as usize] = p ^ q;
+                i -= 1;
+            }
+
+            c -= c_step * thread_count as isize;
+        }
+    });
 }
 
 fn induce_partial_order_16u_omp(
@@ -5801,21 +5820,19 @@ fn final_sorting_scan_left_to_right_32s_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    let cache = unsafe { cache_ptr.as_slice() };
-                    compact_and_place_cached_suffixes(
-                        sa,
-                        cache,
-                        omp_block_start as SaSint,
-                        omp_block_size as SaSint,
-                    );
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            let end = omp_block_start + omp_block_size;
+            // SAFETY: this worker owns the cache block and its scatter destinations.
+            unsafe {
+                let cache = cache_ptr.slice_mut(omp_block_start..end);
+                compact_and_place_cached_suffixes(sa_ptr.as_ptr(), cache);
+            }
+        });
     }
 }
 
@@ -6003,21 +6020,19 @@ fn final_sorting_scan_right_to_left_32s_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    let cache = unsafe { cache_ptr.as_slice() };
-                    compact_and_place_cached_suffixes(
-                        sa,
-                        cache,
-                        omp_block_start as SaSint,
-                        omp_block_size as SaSint,
-                    );
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            let end = omp_block_start + omp_block_size;
+            // SAFETY: this worker owns the cache block and its scatter destinations.
+            unsafe {
+                let cache = cache_ptr.slice_mut(omp_block_start..end);
+                compact_and_place_cached_suffixes(sa_ptr.as_ptr(), cache);
+            }
+        });
     }
 }
 
@@ -6169,17 +6184,17 @@ fn clear_lms_suffixes_omp(
         let bucket_start_ref: &[SaSint] = bucket_start;
         let bucket_end_ref: &[SaSint] = bucket_end;
         for_each_thread(thread_count, |t| {
-                let mut c = t;
-                let sa = unsafe { sa_ptr.as_slice() };
-                while c < k_usize {
-                    if bucket_end_ref[c] > bucket_start_ref[c] {
-                        let start = bucket_start_ref[c] as usize;
-                        let end = bucket_end_ref[c] as usize;
-                        sa[start..end].fill(0);
-                    }
-                    c += thread_count;
+            let mut c = t;
+
+            while c < k_usize {
+                if bucket_end_ref[c] > bucket_start_ref[c] {
+                    let start = bucket_start_ref[c] as usize;
+                    let end = bucket_end_ref[c] as usize;
+                    unsafe { sa_ptr.slice_mut(start..end) }.fill(0);
                 }
-            });
+                c += thread_count;
+            }
+        });
     }
 }
 
@@ -7410,7 +7425,6 @@ fn reconstruct_compacted_lms_suffixes_32s_2k_omp(
     n: SaSint,
     k: SaSint,
     m: SaSint,
-    fs: SaSint,
     f: SaSint,
     buckets: &mut [SaSint],
     local_buckets: SaSint,
@@ -7418,10 +7432,6 @@ fn reconstruct_compacted_lms_suffixes_32s_2k_omp(
     thread_state: &mut [ThreadState],
 ) {
     if f > 0 {
-        let dst = (n - m - 1) as usize;
-        let src = (n + fs - m) as usize;
-        sa.copy_within(src..src + f as usize, dst);
-
         count_and_gather_compacted_lms_suffixes_32s_2k_omp(
             t,
             sa,
@@ -9164,7 +9174,7 @@ fn main_32s_recursion(
     fs: SaSint,
     threads: SaSint,
     thread_state: &mut [ThreadState],
-    local_buffer: &mut [SaSint],
+    local_buffer_ptr: *mut SaSint,
 ) -> SaSint {
     let fs = fs.min(SAINT_MAX - n);
     let local_buffer_size = SaSint::try_from(LIBSAIS_LOCAL_BUFFER_SIZE).expect("fits");
@@ -9225,26 +9235,27 @@ fn main_32s_recursion(
         };
         let need = 6 * k_usize;
         let use_local_buffer = local_buffer_size > fs;
-        let buckets_ptr = if use_local_buffer {
-            local_buffer.as_mut_ptr()
+        // An in-array bucket allocation leaves the prefix up to its start
+        // available as SA workspace during phases that use the buckets.
+        let (buckets_ptr, sa_prefix_len) = if use_local_buffer {
+            (local_buffer_ptr, total_len)
         } else {
             unsafe {
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
                 let start =
                     if fs_usize >= need + alignment && ((fs_usize - alignment) / k_usize) >= 6 {
-                        let byte_ptr = sa[total_len - need - alignment..].as_mut_ptr() as usize;
+                        let byte_ptr = sa_ptr.add(total_len - need - alignment) as usize;
                         let aligned = align_up(byte_ptr, alignment * mem::size_of::<SaSint>());
                         (aligned - sa_ptr as usize) / mem::size_of::<SaSint>()
                     } else {
                         total_len - need
                     };
-                sa[start..].as_mut_ptr()
+                (sa_ptr.add(start), start)
             }
         };
 
         let m = unsafe {
             let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
             count_and_gather_lms_suffixes_32s_4k_omp(
                 t,
@@ -9280,7 +9291,7 @@ fn main_32s_recursion(
 
             unsafe {
                 let t = std::slice::from_raw_parts(t_ptr, n_usize);
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                 let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
                 let (_, induction_bucket) = buckets.split_at_mut(4 * k_usize);
                 radix_sort_lms_suffixes_32s_6k_omp(t, sa, n, m, induction_bucket, threads);
@@ -9339,18 +9350,15 @@ fn main_32s_recursion(
                 let new_t_start =
                     total_len - usize::try_from(m - f).expect("m - f must be non-negative");
                 if main_32s_recursion(
-                    unsafe {
-                        std::slice::from_raw_parts_mut(sa_ptr, total_len)[new_t_start..]
-                            .as_mut_ptr()
-                    },
+                    unsafe { sa_ptr.add(new_t_start) },
                     sa_ptr,
-                    sa_capacity,
+                    new_t_start,
                     m - f,
                     names - f,
                     fs + n - 2 * m + f,
                     threads,
                     thread_state,
-                    local_buffer,
+                    local_buffer_ptr,
                 ) != 0
                 {
                     return -2;
@@ -9358,7 +9366,14 @@ fn main_32s_recursion(
 
                 unsafe {
                     let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-                    let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                    crate::move_unique_lms_suffixes(
+                        std::slice::from_raw_parts_mut(sa_ptr, total_len),
+                        n,
+                        m,
+                        fs,
+                        f,
+                    );
+                    let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                     let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
                     reconstruct_compacted_lms_suffixes_32s_2k_omp(
                         t,
@@ -9366,7 +9381,6 @@ fn main_32s_recursion(
                         n,
                         k,
                         m,
-                        fs,
                         f,
                         buckets,
                         SaSint::from(use_local_buffer),
@@ -9385,7 +9399,7 @@ fn main_32s_recursion(
             unsafe {
                 let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
                 initialize_buckets_start_and_end_32s_4k(k, buckets);
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                 place_lms_suffixes_histogram_32s_4k(sa, n, k, m, buckets);
                 let t = std::slice::from_raw_parts(t_ptr, n_usize);
                 induce_final_order_32s_4k(t, sa, n, k, buckets, threads, thread_state);
@@ -9399,7 +9413,7 @@ fn main_32s_recursion(
             unsafe {
                 let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
                 initialize_buckets_start_and_end_32s_6k(k, buckets);
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                 place_lms_suffixes_histogram_32s_6k(sa, n, k, m, buckets);
                 let t = std::slice::from_raw_parts(t_ptr, n_usize);
                 induce_final_order_32s_6k(t, sa, n, k, buckets, threads, thread_state);
@@ -9416,26 +9430,27 @@ fn main_32s_recursion(
         };
         let need = 4 * k_usize;
         let use_local_buffer = local_buffer_size > fs;
-        let buckets_ptr = if use_local_buffer {
-            local_buffer.as_mut_ptr()
+        // An in-array bucket allocation leaves the prefix up to its start
+        // available as SA workspace during phases that use the buckets.
+        let (buckets_ptr, sa_prefix_len) = if use_local_buffer {
+            (local_buffer_ptr, total_len)
         } else {
             unsafe {
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
                 let start =
                     if fs_usize >= need + alignment && ((fs_usize - alignment) / k_usize) >= 4 {
-                        let byte_ptr = sa[total_len - need - alignment..].as_mut_ptr() as usize;
+                        let byte_ptr = sa_ptr.add(total_len - need - alignment) as usize;
                         let aligned = align_up(byte_ptr, alignment * mem::size_of::<SaSint>());
                         (aligned - sa_ptr as usize) / mem::size_of::<SaSint>()
                     } else {
                         total_len - need
                     };
-                sa[start..].as_mut_ptr()
+                (sa_ptr.add(start), start)
             }
         };
 
         let m = unsafe {
             let t = std::slice::from_raw_parts(t_ptr, n_usize);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
             count_and_gather_lms_suffixes_32s_2k_omp(
                 t,
@@ -9481,18 +9496,15 @@ fn main_32s_recursion(
                 let new_t_start =
                     total_len - usize::try_from(m - f).expect("m - f must be non-negative");
                 if main_32s_recursion(
-                    unsafe {
-                        std::slice::from_raw_parts_mut(sa_ptr, total_len)[new_t_start..]
-                            .as_mut_ptr()
-                    },
+                    unsafe { sa_ptr.add(new_t_start) },
                     sa_ptr,
-                    sa_capacity,
+                    new_t_start,
                     m - f,
                     names - f,
                     fs + n - 2 * m + f,
                     threads,
                     thread_state,
-                    local_buffer,
+                    local_buffer_ptr,
                 ) != 0
                 {
                     return -2;
@@ -9500,7 +9512,14 @@ fn main_32s_recursion(
 
                 unsafe {
                     let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-                    let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                    crate::move_unique_lms_suffixes(
+                        std::slice::from_raw_parts_mut(sa_ptr, total_len),
+                        n,
+                        m,
+                        fs,
+                        f,
+                    );
+                    let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                     let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
                     reconstruct_compacted_lms_suffixes_32s_2k_omp(
                         t,
@@ -9508,7 +9527,6 @@ fn main_32s_recursion(
                         n,
                         k,
                         m,
-                        fs,
                         f,
                         buckets,
                         SaSint::from(use_local_buffer),
@@ -9533,7 +9551,7 @@ fn main_32s_recursion(
         unsafe {
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
             initialize_buckets_start_and_end_32s_4k(k, buckets);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             place_lms_suffixes_histogram_32s_4k(sa, n, k, m, buckets);
             let t = std::slice::from_raw_parts(t_ptr, n_usize);
             induce_final_order_32s_4k(t, sa, n, k, buckets, threads, thread_state);
@@ -9549,26 +9567,27 @@ fn main_32s_recursion(
         };
         let need = 2 * k_usize;
         let use_local_buffer = local_buffer_size > fs;
-        let buckets_ptr = if use_local_buffer {
-            local_buffer.as_mut_ptr()
+        // An in-array bucket allocation leaves the prefix up to its start
+        // available as SA workspace during phases that use the buckets.
+        let (buckets_ptr, sa_prefix_len) = if use_local_buffer {
+            (local_buffer_ptr, total_len)
         } else {
             unsafe {
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
                 let start =
                     if fs_usize >= need + alignment && ((fs_usize - alignment) / k_usize) >= 2 {
-                        let byte_ptr = sa[total_len - need - alignment..].as_mut_ptr() as usize;
+                        let byte_ptr = sa_ptr.add(total_len - need - alignment) as usize;
                         let aligned = align_up(byte_ptr, alignment * mem::size_of::<SaSint>());
                         (aligned - sa_ptr as usize) / mem::size_of::<SaSint>()
                     } else {
                         total_len - need
                     };
-                sa[start..].as_mut_ptr()
+                (sa_ptr.add(start), start)
             }
         };
 
         let m = unsafe {
             let t = std::slice::from_raw_parts(t_ptr, n_usize);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
             count_and_gather_lms_suffixes_32s_2k_omp(
                 t,
@@ -9621,18 +9640,15 @@ fn main_32s_recursion(
                 let new_t_start =
                     total_len - usize::try_from(m - f).expect("m - f must be non-negative");
                 if main_32s_recursion(
-                    unsafe {
-                        std::slice::from_raw_parts_mut(sa_ptr, total_len)[new_t_start..]
-                            .as_mut_ptr()
-                    },
+                    unsafe { sa_ptr.add(new_t_start) },
                     sa_ptr,
-                    sa_capacity,
+                    new_t_start,
                     m - f,
                     names - f,
                     fs + n - 2 * m + f,
                     threads,
                     thread_state,
-                    local_buffer,
+                    local_buffer_ptr,
                 ) != 0
                 {
                     return -2;
@@ -9640,7 +9656,14 @@ fn main_32s_recursion(
 
                 unsafe {
                     let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-                    let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                    crate::move_unique_lms_suffixes(
+                        std::slice::from_raw_parts_mut(sa_ptr, total_len),
+                        n,
+                        m,
+                        fs,
+                        f,
+                    );
+                    let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                     let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
                     reconstruct_compacted_lms_suffixes_32s_2k_omp(
                         t,
@@ -9648,7 +9671,6 @@ fn main_32s_recursion(
                         n,
                         k,
                         m,
-                        fs,
                         f,
                         buckets,
                         SaSint::from(use_local_buffer),
@@ -9673,7 +9695,7 @@ fn main_32s_recursion(
         unsafe {
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
             initialize_buckets_end_32s_2k(k, buckets);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             place_lms_suffixes_histogram_32s_2k(sa, n, k, m, buckets);
         }
 
@@ -9694,19 +9716,18 @@ fn main_32s_recursion(
         } else {
             16usize
         };
-        let mut buckets_ptr = if let Some(ref mut heap) = heap_buckets {
-            heap.as_mut_ptr()
+        let (mut buckets_ptr, sa_prefix_len) = if let Some(ref mut heap) = heap_buckets {
+            (heap.as_mut_ptr(), total_len)
         } else {
             unsafe {
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
                 let start = if fs_usize >= k_usize + alignment {
-                    let byte_ptr = sa[total_len - k_usize - alignment..].as_mut_ptr() as usize;
+                    let byte_ptr = sa_ptr.add(total_len - k_usize - alignment) as usize;
                     let aligned = align_up(byte_ptr, alignment * mem::size_of::<SaSint>());
                     (aligned - sa_ptr as usize) / mem::size_of::<SaSint>()
                 } else {
                     total_len - k_usize
                 };
-                sa[start..].as_mut_ptr()
+                (sa_ptr.add(start), start)
             }
         };
 
@@ -9728,14 +9749,14 @@ fn main_32s_recursion(
 
         let m = unsafe {
             let t = std::slice::from_raw_parts(t_ptr, n_usize);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, k_usize);
             radix_sort_lms_suffixes_32s_1k(t, sa, n, buckets)
         };
         if m > 1 {
             unsafe {
                 let t = std::slice::from_raw_parts(t_ptr, n_usize);
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                 let buckets = std::slice::from_raw_parts_mut(buckets_ptr, k_usize);
                 induce_partial_order_32s_1k_omp(t, sa, n, k, buckets, threads, thread_state);
             }
@@ -9760,18 +9781,15 @@ fn main_32s_recursion(
                 let new_t_start =
                     total_len - usize::try_from(m - f).expect("m - f must be non-negative");
                 if main_32s_recursion(
-                    unsafe {
-                        std::slice::from_raw_parts_mut(sa_ptr, total_len)[new_t_start..]
-                            .as_mut_ptr()
-                    },
+                    unsafe { sa_ptr.add(new_t_start) },
                     sa_ptr,
-                    sa_capacity,
+                    new_t_start,
                     m - f,
                     names - f,
                     fs + n - 2 * m + f,
                     threads,
                     thread_state,
-                    local_buffer,
+                    local_buffer_ptr,
                 ) != 0
                 {
                     return -2;
@@ -9800,7 +9818,7 @@ fn main_32s_recursion(
             }
             unsafe {
                 let t = std::slice::from_raw_parts(t_ptr, n_usize);
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                 let buckets = std::slice::from_raw_parts_mut(buckets_ptr, k_usize);
                 place_lms_suffixes_interval_32s_1k(t, sa, k, m, buckets);
             }
@@ -9808,7 +9826,7 @@ fn main_32s_recursion(
 
         unsafe {
             let t = std::slice::from_raw_parts(t_ptr, n_usize);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, k_usize);
             induce_final_order_32s_1k(t, sa, n, k, buckets, threads, thread_state);
         }
@@ -9836,7 +9854,7 @@ fn main_32s_entry(
         fs,
         threads,
         thread_state,
-        &mut local_buffer[LIBSAIS_LOCAL_BUFFER_SIZE..],
+        local_buffer[LIBSAIS_LOCAL_BUFFER_SIZE..].as_mut_ptr(),
     )
 }
 
@@ -9896,10 +9914,10 @@ fn main_16u(
         let names = renumber_and_gather_lms_suffixes_omp(sa, n, m, fs, threads, thread_state);
         if names < m {
             let recursive_t_start = (n + fs - m) as usize;
-            let recursive_t_ptr = sa[recursive_t_start..].as_mut_ptr();
+            let (workspace, reduced_text) = sa.split_at_mut(recursive_t_start);
             if main_32s_entry(
-                recursive_t_ptr,
-                sa,
+                reduced_text.as_mut_ptr(),
+                workspace,
                 m,
                 names,
                 fs + n - 2 * m,
@@ -11258,26 +11276,33 @@ fn unbwt_decode_omp(
     let block_remainder = blocks % num_threads;
     let u_ptr = SyncMutPtr::new(u);
     for_each_thread(num_threads, |thread| {
-            let block_count = block_stride + usize::from(thread < block_remainder);
-            let block_start = block_stride * thread + thread.min(block_remainder);
-            let tail = if thread + 1 < num_threads {
-                r
-            } else {
-                remainder
-            };
-            let u = unsafe { u_ptr.as_slice() };
-            unbwt_decode_blocks(
-                &mut u[r * block_start..],
-                p,
-                r,
-                &i[block_start..],
-                bucket2,
-                fastbits,
-                shift,
-                block_count,
-                tail,
-            );
-        });
+        let block_count = block_stride + usize::from(thread < block_remainder);
+        let block_start = block_stride * thread + thread.min(block_remainder);
+        let tail = if thread + 1 < num_threads {
+            r
+        } else {
+            remainder
+        };
+        let start = r * block_start;
+        let end = if thread + 1 == num_threads {
+            n
+        } else {
+            start + r * block_count
+        };
+        // SAFETY: each worker borrows its own output blocks.
+        let output = unsafe { u_ptr.slice_mut(start..end) };
+        unbwt_decode_blocks(
+            output,
+            p,
+            r,
+            &i[block_start..],
+            bucket2,
+            fastbits,
+            shift,
+            block_count,
+            tail,
+        );
+    });
 }
 
 fn unbwt_decode_lanes<const LANES: usize>(
@@ -17201,13 +17226,13 @@ mod tests {
         let mut rust_buckets = vec![0; 2 * k as usize];
         let mut c_buckets = rust_buckets.clone();
         let mut rust_thread_state = alloc_thread_state(1).unwrap();
+        crate::move_unique_lms_suffixes(&mut rust_sa, n, m, fs, f);
         reconstruct_compacted_lms_suffixes_32s_2k_omp(
             &mut rust_t,
             &mut rust_sa,
             n,
             k,
             m,
-            fs,
             f,
             &mut rust_buckets,
             0,

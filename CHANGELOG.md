@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+### Changed
+
+* Internal cache, bucket and induction helpers are crate-private. Contexts
+  expose their constructors and operations while keeping scratch state private.
+* The 32-bit and 64-bit parallel PLCP entry points are unsafe when supplied a
+  raw suffix-array slice. Callers must establish that it is an in-bounds
+  permutation before the parallel scatter.
+
+### Fixed
+
+* Cached suffix placement keeps its single pass and shares only raw destination
+  pointers across workers. The cache and gather phases use disjoint worker
+  ranges. Fixes the public helper boundary reported in
+  [#7](https://github.com/henriksson-lab/libsais-rs/issues/7).
+* Recursive input, working suffix-array ranges, and bucket borrows are disjoint.
+  Parallel inverse BWT workers borrow only their own output range.
+
 ## 0.2.4
 
 ### Fixed

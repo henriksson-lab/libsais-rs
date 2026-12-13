@@ -189,63 +189,74 @@ fn rayon_pool_for_threads(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
     Some(Arc::clone(pool))
 }
 
-/// Raw `*mut T` wrapper that is `Send + Sync` so it can be moved into rayon
-/// closures without the borrow checker rejecting concurrent aliasing.
-///
-/// This exists to translate OpenMP-style parallel regions that take a single
-/// mutable buffer (e.g. the suffix array `SA`) and have each "thread" write
-/// to a disjoint slice of it. The C original implicitly shares the pointer
-/// across threads via OMP shared-memory semantics; the Rust port reproduces
-/// the same sharing through this raw-pointer alias.
-///
-/// SAFETY: every call to [`SyncMutPtr::as_slice`] hands out a `&mut [T]` that
-/// notionally covers the entire buffer. The caller MUST guarantee that
-/// concurrent threads only read and write disjoint indices — this is the
-/// same invariant OpenMP relies on, and is exactly what the `omp_block_start
-/// / omp_block_size` partitioning in libsais already establishes.
+/// A scoped pointer to shared working storage. Parallel phases use either
+/// exclusive subranges or individual scatter accesses. The unsafe methods
+/// require the caller to establish the corresponding access rights.
 #[derive(Copy, Clone)]
-pub(crate) struct SyncMutPtr<T> {
+pub(crate) struct SyncMutPtr<'a, T> {
     ptr: *mut T,
     len: usize,
+    borrow: PhantomData<&'a mut [T]>,
 }
 
-unsafe impl<T: Send> Send for SyncMutPtr<T> {}
-unsafe impl<T: Send> Sync for SyncMutPtr<T> {}
+unsafe impl<T: Send> Send for SyncMutPtr<'_, T> {}
+unsafe impl<T: Send> Sync for SyncMutPtr<'_, T> {}
 
-impl<T> SyncMutPtr<T> {
-    pub(crate) fn new(slice: &mut [T]) -> Self {
+impl<'a, T> SyncMutPtr<'a, T> {
+    pub(crate) fn new(slice: &'a mut [T]) -> Self {
         Self {
             ptr: slice.as_mut_ptr(),
             len: slice.len(),
+            borrow: PhantomData,
         }
     }
 
-    /// Reconstruct a `&mut [T]` view of the underlying buffer.
-    ///
-    /// SAFETY: caller must ensure no other live `&mut [T]` (whether obtained
-    /// through this method on another thread or via the original Rust
-    /// reference) accesses the same indices concurrently. Inside an OpenMP-
-    /// style parallel region this is upheld by the block partitioning logic.
+    pub(crate) fn as_ptr(&self) -> *mut T {
+        self.ptr
+    }
+
+    /// # Safety
+    /// The addressed element must be initialized and have no concurrent writer.
+    pub(crate) unsafe fn read(&self, index: usize) -> T
+    where
+        T: Copy,
+    {
+        assert!(index < self.len);
+        unsafe { *self.ptr.add(index) }
+    }
+
+    /// # Safety
+    /// The caller must exclusively own the addressed element during the write.
+    pub(crate) unsafe fn write(&self, index: usize, value: T) {
+        assert!(index < self.len);
+        unsafe { *self.ptr.add(index) = value };
+    }
+
+    /// # Safety
+    /// The range must be exclusive for the duration of the returned borrow.
     #[allow(clippy::mut_from_ref)]
-    pub(crate) unsafe fn as_slice<'a>(&'a self) -> &'a mut [T] {
-        std::slice::from_raw_parts_mut(self.ptr, self.len)
+    pub(crate) unsafe fn slice_mut(&self, range: std::ops::Range<usize>) -> &mut [T] {
+        assert!(range.start <= range.end && range.end <= self.len);
+        unsafe {
+            std::slice::from_raw_parts_mut(self.ptr.add(range.start), range.end - range.start)
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ThreadCache {
-    pub symbol: SaSint,
-    pub index: SaSint,
+struct ThreadCache {
+    symbol: SaSint,
+    index: SaSint,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ThreadState {
-    pub position: FastSint,
-    pub count: FastSint,
-    pub m: FastSint,
-    pub last_lms_suffix: FastSint,
-    pub buckets: Vec<SaSint>,
-    pub cache: Vec<ThreadCache>,
+struct ThreadState {
+    position: FastSint,
+    count: FastSint,
+    m: FastSint,
+    last_lms_suffix: FastSint,
+    buckets: Vec<SaSint>,
+    cache: Vec<ThreadCache>,
 }
 
 impl ThreadState {
@@ -263,41 +274,37 @@ impl ThreadState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
-    pub buckets: Vec<SaSint>,
-    pub thread_state: Option<Vec<ThreadState>>,
-    pub threads: FastSint,
+    buckets: Vec<SaSint>,
+    thread_state: Option<Vec<ThreadState>>,
+    threads: FastSint,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnbwtContext {
-    pub bucket2: Vec<SaUint>,
-    pub fastbits: Vec<u16>,
-    pub buckets: Option<Vec<SaUint>>,
-    pub threads: FastSint,
+    bucket2: Vec<SaUint>,
+    fastbits: Vec<u16>,
+    buckets: Option<Vec<SaUint>>,
+    threads: FastSint,
 }
 
 /// Internal helper: buckets index2.
-#[doc(hidden)]
-pub fn buckets_index2(c: FastUint, s: FastUint) -> FastUint {
+fn buckets_index2(c: FastUint, s: FastUint) -> FastUint {
     (c << 1) + s
 }
 
 /// Internal helper: buckets index4.
-#[doc(hidden)]
-pub fn buckets_index4(c: FastUint, s: FastUint) -> FastUint {
+fn buckets_index4(c: FastUint, s: FastUint) -> FastUint {
     (c << 2) + s
 }
 
 /// Internal helper: align up.
-#[doc(hidden)]
-pub fn align_up(value: usize, alignment: usize) -> usize {
+fn align_up(value: usize, alignment: usize) -> usize {
     debug_assert!(alignment.is_power_of_two());
     (value + alignment - 1) & !(alignment - 1)
 }
 
 /// Internal helper: alloc thread state.
-#[doc(hidden)]
-pub fn alloc_thread_state(threads: SaSint) -> Option<Vec<ThreadState>> {
+fn alloc_thread_state(threads: SaSint) -> Option<Vec<ThreadState>> {
     if threads <= 0 {
         return None;
     }
@@ -307,8 +314,7 @@ pub fn alloc_thread_state(threads: SaSint) -> Option<Vec<ThreadState>> {
 }
 
 /// Internal helper: create ctx main.
-#[doc(hidden)]
-pub fn create_ctx_main(threads: SaSint) -> Option<Context> {
+fn create_ctx_main(threads: SaSint) -> Option<Context> {
     if threads <= 0 {
         return None;
     }
@@ -342,8 +348,7 @@ pub fn create_ctx() -> Option<Context> {
 pub fn free_ctx(_ctx: Context) {}
 
 /// Internal helper: unbwt create ctx main.
-#[doc(hidden)]
-pub fn unbwt_create_ctx_main(threads: SaSint) -> Option<UnbwtContext> {
+fn unbwt_create_ctx_main(threads: SaSint) -> Option<UnbwtContext> {
     if threads <= 0 {
         return None;
     }
@@ -363,10 +368,6 @@ pub fn unbwt_create_ctx_main(threads: SaSint) -> Option<UnbwtContext> {
     })
 }
 
-/// Internal helper: unbwt free ctx main.
-#[doc(hidden)]
-pub fn unbwt_free_ctx_main(_ctx: UnbwtContext) {}
-
 /// Creates the libsais reverse BWT context that allows reusing allocated memory with each libsais_unbwt_* operation.
 /// In multi-threaded environments, use one context per thread for parallel executions.
 ///
@@ -383,8 +384,7 @@ pub fn unbwt_create_ctx() -> Option<UnbwtContext> {
 pub fn unbwt_free_ctx(_ctx: UnbwtContext) {}
 
 /// Internal helper: count negative marked suffixes.
-#[doc(hidden)]
-pub fn count_negative_marked_suffixes(
+fn count_negative_marked_suffixes(
     sa: &[SaSint],
     block_start: FastSint,
     block_size: FastSint,
@@ -396,8 +396,7 @@ pub fn count_negative_marked_suffixes(
 }
 
 /// Internal helper: count zero marked suffixes.
-#[doc(hidden)]
-pub fn count_zero_marked_suffixes(
+fn count_zero_marked_suffixes(
     sa: &[SaSint],
     block_start: FastSint,
     block_size: FastSint,
@@ -408,10 +407,11 @@ pub fn count_zero_marked_suffixes(
         .sum()
 }
 
-/// Internal helper: place cached suffixes.
-#[doc(hidden)]
-pub fn place_cached_suffixes(
-    sa: &mut [SaSint],
+/// # Safety
+/// All selected symbols must be in bounds for the suffix array, and the
+/// caller must have exclusive access to their destinations.
+unsafe fn place_cached_suffixes(
+    sa: *mut SaSint,
     cache: &[ThreadCache],
     block_start: FastSint,
     block_size: FastSint,
@@ -426,44 +426,30 @@ pub fn place_cached_suffixes(
 
     for entry in entries {
         let slot = usize::try_from(entry.symbol).expect("cache symbol must be non-negative");
-        sa[slot] = entry.index;
+        unsafe { *sa.add(slot) = entry.index };
     }
 }
 
-/// Internal helper: compact and place cached suffixes.
-#[doc(hidden)]
-pub fn compact_and_place_cached_suffixes(
-    sa: &mut [SaSint],
-    cache: &mut [ThreadCache],
-    block_start: FastSint,
-    block_size: FastSint,
-) {
-    let start = usize::try_from(block_start).expect("block_start must be non-negative");
-    let len = usize::try_from(block_size).expect("block_size must be non-negative");
-    let read_start = if cache.len() >= start + len { start } else { 0 };
-    let read_end = read_start + len;
-
-    let mut write = read_start;
-    let sa_ptr = sa.as_mut_ptr();
-    let cache_ptr = cache.as_mut_ptr();
-
-    // SAFETY: read/write stay inside the selected cache range. Non-negative
-    // symbols are suffix-array slots produced by preceding libsais stages.
-    unsafe {
-        for read in read_start..read_end {
-            let entry = *cache_ptr.add(read);
-            if entry.symbol >= 0 {
-                *cache_ptr.add(write) = entry;
-                *sa_ptr.add(entry.symbol as usize) = entry.index;
-                write += 1;
+/// # Safety
+/// Every nonnegative symbol must identify an in-bounds writable SA slot,
+/// and no other worker may access those slots during this call.
+unsafe fn compact_and_place_cached_suffixes(sa: *mut SaSint, cache: &mut [ThreadCache]) {
+    let mut write = 0;
+    for read in 0..cache.len() {
+        let entry = cache[read];
+        if entry.symbol >= 0 {
+            // SAFETY: write never advances past read, and the caller owns the destination.
+            unsafe {
+                *cache.get_unchecked_mut(write) = entry;
+                *sa.add(entry.symbol as usize) = entry.index;
             }
+            write += 1;
         }
     }
 }
 
 /// Internal helper: flip suffix markers (OpenMP variant).
-#[doc(hidden)]
-pub fn flip_suffix_markers_omp(sa: &mut [SaSint], l: SaSint, threads: SaSint) {
+fn flip_suffix_markers_omp(sa: &mut [SaSint], l: SaSint, threads: SaSint) {
     let len = usize::try_from(l).expect("l must be non-negative");
     let omp_num_threads = if threads > 1 && l >= 65_536 {
         usize::try_from(threads).expect("threads must be non-negative")
@@ -497,8 +483,7 @@ pub fn flip_suffix_markers_omp(sa: &mut [SaSint], l: SaSint, threads: SaSint) {
 }
 
 /// Internal helper: gather lms suffixes 8u.
-#[doc(hidden)]
-pub fn gather_lms_suffixes_8u(
+fn gather_lms_suffixes_8u(
     t: &[u8],
     sa: &mut [SaSint],
     n: SaSint,
@@ -528,13 +513,15 @@ pub fn gather_lms_suffixes_8u(
 
     let mut f0 = usize::from(c0 >= c1);
     let mut f1: usize;
-    let mut i = block_start + block_size - 2;
+    let Some(mut i) = (block_start + block_size).checked_sub(2) else {
+        return;
+    };
     let limit = block_start + 3;
 
     // Upstream uses a prefetch distance of 256 in this gather loop.
     let prefetch_distance = 256isize;
     let t_ptr = t.as_ptr();
-    while i >= limit {
+    while i >= limit && m >= 3 {
         libsais_prefetchr(t_ptr.wrapping_offset(i as isize - prefetch_distance));
         c1 = t[i] as FastSint;
         f1 = usize::from(c1 > (c0 - f0 as FastSint));
@@ -563,7 +550,7 @@ pub fn gather_lms_suffixes_8u(
     }
 
     let tail_limit = limit - 3;
-    while i >= tail_limit {
+    while i >= tail_limit && m >= 0 {
         c1 = c0;
         c0 = t[i] as FastSint;
         f1 = f0;
@@ -576,12 +563,13 @@ pub fn gather_lms_suffixes_8u(
         i -= 1;
     }
 
-    sa[m as usize] = (i + 1) as SaSint;
+    if m >= 0 {
+        sa[m as usize] = (i + 1) as SaSint;
+    }
 }
 
 /// Internal helper: gather lms suffixes 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn gather_lms_suffixes_8u_omp(
+fn gather_lms_suffixes_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     n: SaSint,
@@ -624,24 +612,30 @@ pub fn gather_lms_suffixes_8u_omp(
         .collect();
 
     for_each_thread(omp_num_threads, |omp_thread_num| {
-                let omp_block_start = omp_thread_num * omp_block_stride;
-                let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                    omp_block_stride
-                } else {
-                    n_usize - omp_block_start
-                };
-                // SAFETY: disjoint per-thread block plus a single tail write to
-                // sa[n-1-suffix_counts_after[t]], which is unique per thread.
-                let sa = unsafe { sa_ptr.as_slice() };
-                gather_lms_suffixes_8u(
-                    t,
-                    sa,
-                    n,
-                    n as FastSint - 1 - suffix_counts_after_slice[omp_thread_num],
-                    omp_block_start as FastSint,
-                    omp_block_size as FastSint,
-                );
-            });
+        let omp_block_start = omp_thread_num * omp_block_stride;
+        let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+            omp_block_stride
+        } else {
+            n_usize - omp_block_start
+        };
+        // SAFETY: disjoint per-thread block plus a single tail write to
+        // sa[n-1-suffix_counts_after[t]], which is unique per thread.
+        let count = thread_state[omp_thread_num].m as usize;
+        if count == 0 {
+            return;
+        }
+        let end = n_usize - suffix_counts_after_slice[omp_thread_num] as usize;
+        // SAFETY: suffix counts assign each worker a separate output range.
+        let output = unsafe { sa_ptr.slice_mut(end - count..end) };
+        gather_lms_suffixes_8u(
+            t,
+            output,
+            n,
+            count as FastSint - 1,
+            omp_block_start as FastSint,
+            omp_block_size as FastSint,
+        );
+    });
 
     for omp_thread_num in 0..omp_num_threads {
         if last_lms_suffixes[omp_thread_num] != FastSint::MIN {
@@ -653,8 +647,7 @@ pub fn gather_lms_suffixes_8u_omp(
 }
 
 /// Internal helper: gather lms suffixes 32s.
-#[doc(hidden)]
-pub fn gather_lms_suffixes_32s(t: &[SaSint], sa: &mut [SaSint], n: SaSint) -> SaSint {
+fn gather_lms_suffixes_32s(t: &[SaSint], sa: &mut [SaSint], n: SaSint) -> SaSint {
     let n_usize = usize::try_from(n).expect("n must be non-negative");
     let mut i = n as FastSint - 2;
     let mut m = n_usize - 1;
@@ -701,8 +694,7 @@ pub fn gather_lms_suffixes_32s(t: &[SaSint], sa: &mut [SaSint], n: SaSint) -> Sa
 }
 
 /// Internal helper: gather compacted lms suffixes 32s.
-#[doc(hidden)]
-pub fn gather_compacted_lms_suffixes_32s(t: &[SaSint], sa: &mut [SaSint], n: SaSint) -> SaSint {
+fn gather_compacted_lms_suffixes_32s(t: &[SaSint], sa: &mut [SaSint], n: SaSint) -> SaSint {
     let n_usize = usize::try_from(n).expect("n must be non-negative");
     let mut i = n as FastSint - 2;
     let mut m = n_usize - 1;
@@ -749,8 +741,7 @@ pub fn gather_compacted_lms_suffixes_32s(t: &[SaSint], sa: &mut [SaSint], n: SaS
 }
 
 /// Internal helper: count lms suffixes 32s 4k.
-#[doc(hidden)]
-pub fn count_lms_suffixes_32s_4k(t: &[SaSint], n: SaSint, k: SaSint, buckets: &mut [SaSint]) {
+fn count_lms_suffixes_32s_4k(t: &[SaSint], n: SaSint, k: SaSint, buckets: &mut [SaSint]) {
     buckets.fill(0);
     let n_usize = usize::try_from(n).expect("n must be non-negative");
     let _k_usize = usize::try_from(k).expect("k must be non-negative");
@@ -793,8 +784,7 @@ pub fn count_lms_suffixes_32s_4k(t: &[SaSint], n: SaSint, k: SaSint, buckets: &m
 }
 
 /// Internal helper: count lms suffixes 32s 2k.
-#[doc(hidden)]
-pub fn count_lms_suffixes_32s_2k(t: &[SaSint], n: SaSint, k: SaSint, buckets: &mut [SaSint]) {
+fn count_lms_suffixes_32s_2k(t: &[SaSint], n: SaSint, k: SaSint, buckets: &mut [SaSint]) {
     buckets.fill(0);
     let n_usize = usize::try_from(n).expect("n must be non-negative");
     let _k_usize = usize::try_from(k).expect("k must be non-negative");
@@ -837,13 +827,7 @@ pub fn count_lms_suffixes_32s_2k(t: &[SaSint], n: SaSint, k: SaSint, buckets: &m
 }
 
 /// Internal helper: count compacted lms suffixes 32s 2k.
-#[doc(hidden)]
-pub fn count_compacted_lms_suffixes_32s_2k(
-    t: &[SaSint],
-    n: SaSint,
-    k: SaSint,
-    buckets: &mut [SaSint],
-) {
+fn count_compacted_lms_suffixes_32s_2k(t: &[SaSint], n: SaSint, k: SaSint, buckets: &mut [SaSint]) {
     buckets.fill(0);
     let n_usize = usize::try_from(n).expect("n must be non-negative");
     let _k_usize = usize::try_from(k).expect("k must be non-negative");
@@ -886,8 +870,7 @@ pub fn count_compacted_lms_suffixes_32s_2k(
 }
 
 /// Internal helper: count and gather lms suffixes 8u.
-#[doc(hidden)]
-pub fn count_and_gather_lms_suffixes_8u(
+fn count_and_gather_lms_suffixes_8u(
     t: &[u8],
     sa: &mut [SaSint],
     n: SaSint,
@@ -922,25 +905,25 @@ pub fn count_and_gather_lms_suffixes_8u(
             libsais_prefetchr(t_ptr.wrapping_offset(i - prefetch_distance));
             c1 = t[i as usize] as FastSint;
             f1 = usize::from(c1 > (c0 - f0 as FastSint));
-            sa[m as usize] = (i + 1) as SaSint;
+            sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
             m -= (f1 & !f0) as FastSint;
             buckets[buckets_index4((c0 as SaSint & SAINT_MAX) as usize, f0 + f0 + f1)] += 1;
 
             c0 = t[(i - 1) as usize] as FastSint;
             f0 = usize::from(c0 > (c1 - f1 as FastSint));
-            sa[m as usize] = i as SaSint;
+            sa[(m - omp_block_start) as usize] = i as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index4((c1 as SaSint & SAINT_MAX) as usize, f1 + f1 + f0)] += 1;
 
             c1 = t[(i - 2) as usize] as FastSint;
             f1 = usize::from(c1 > (c0 - f0 as FastSint));
-            sa[m as usize] = (i - 1) as SaSint;
+            sa[(m - omp_block_start) as usize] = (i - 1) as SaSint;
             m -= (f1 & !f0) as FastSint;
             buckets[buckets_index4((c0 as SaSint & SAINT_MAX) as usize, f0 + f0 + f1)] += 1;
 
             c0 = t[(i - 3) as usize] as FastSint;
             f0 = usize::from(c0 > (c1 - f1 as FastSint));
-            sa[m as usize] = (i - 2) as SaSint;
+            sa[(m - omp_block_start) as usize] = (i - 2) as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index4((c1 as SaSint & SAINT_MAX) as usize, f1 + f1 + f0)] += 1;
 
@@ -953,7 +936,7 @@ pub fn count_and_gather_lms_suffixes_8u(
             c0 = t[i as usize] as FastSint;
             f1 = f0;
             f0 = usize::from(c0 > (c1 - f1 as FastSint));
-            sa[m as usize] = (i + 1) as SaSint;
+            sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index4((c1 as SaSint & SAINT_MAX) as usize, f1 + f1 + f0)] += 1;
             i -= 1;
@@ -965,7 +948,7 @@ pub fn count_and_gather_lms_suffixes_8u(
             -1
         };
         f1 = usize::from(c1 > (c0 - f0 as FastSint));
-        sa[m as usize] = (i + 1) as SaSint;
+        sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
         m -= (f1 & !f0) as FastSint;
         buckets[buckets_index4((c0 as SaSint & SAINT_MAX) as usize, f0 + f0 + f1)] += 1;
     }
@@ -974,8 +957,7 @@ pub fn count_and_gather_lms_suffixes_8u(
 }
 
 /// Internal helper: count and gather lms suffixes 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn count_and_gather_lms_suffixes_8u_omp(
+fn count_and_gather_lms_suffixes_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     n: SaSint,
@@ -1015,7 +997,8 @@ pub fn count_and_gather_lms_suffixes_8u_omp(
                 // SAFETY: each thread writes only to sa[omp_block_start..omp_block_start+omp_block_size]
                 // via count_and_gather_lms_suffixes_8u's m index walking backward from
                 // omp_block_start+omp_block_size-1; the regions are disjoint per OMP partitioning.
-                let sa = unsafe { sa_ptr.as_slice() };
+                let sa =
+                    unsafe { sa_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size) };
 
                 state.position = FastSint::try_from(omp_block_start + omp_block_size)
                     .expect("position must fit FastSint");
@@ -1030,10 +1013,8 @@ pub fn count_and_gather_lms_suffixes_8u_omp(
                 .expect("m must fit FastSint");
 
                 if state.m > 0 {
-                    let position =
-                        usize::try_from(state.position).expect("position must be non-negative");
-                    state.last_lms_suffix =
-                        FastSint::try_from(sa[position - 1]).expect("suffix must fit FastSint");
+                    state.last_lms_suffix = FastSint::try_from(sa[omp_block_size - 1])
+                        .expect("suffix must fit FastSint");
                 }
             });
     });
@@ -1063,8 +1044,7 @@ pub fn count_and_gather_lms_suffixes_8u_omp(
 }
 
 /// Internal helper: count and gather lms suffixes 32s 4k.
-#[doc(hidden)]
-pub fn count_and_gather_lms_suffixes_32s_4k(
+fn count_and_gather_lms_suffixes_32s_4k(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -1105,32 +1085,30 @@ pub fn count_and_gather_lms_suffixes_32s_4k(
                 let idx = i - prefetch_distance - lookahead;
                 if idx >= 0 {
                     let symbol = t[idx as usize] as SaSint & SAINT_MAX;
-                    libsais_prefetchw(
-                        buckets_ptr.wrapping_add(buckets_index4(symbol as usize, 0)),
-                    );
+                    libsais_prefetchw(buckets_ptr.wrapping_add(buckets_index4(symbol as usize, 0)));
                 }
             }
             c1 = t[i as usize] as FastSint;
             f1 = usize::from(c1 > (c0 - f0 as FastSint));
-            sa[m as usize] = (i + 1) as SaSint;
+            sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
             m -= (f1 & !f0) as FastSint;
             buckets[buckets_index4((c0 as SaSint & SAINT_MAX) as usize, f0 + f0 + f1)] += 1;
 
             c0 = t[(i - 1) as usize] as FastSint;
             f0 = usize::from(c0 > (c1 - f1 as FastSint));
-            sa[m as usize] = i as SaSint;
+            sa[(m - omp_block_start) as usize] = i as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index4((c1 as SaSint & SAINT_MAX) as usize, f1 + f1 + f0)] += 1;
 
             c1 = t[(i - 2) as usize] as FastSint;
             f1 = usize::from(c1 > (c0 - f0 as FastSint));
-            sa[m as usize] = (i - 1) as SaSint;
+            sa[(m - omp_block_start) as usize] = (i - 1) as SaSint;
             m -= (f1 & !f0) as FastSint;
             buckets[buckets_index4((c0 as SaSint & SAINT_MAX) as usize, f0 + f0 + f1)] += 1;
 
             c0 = t[(i - 3) as usize] as FastSint;
             f0 = usize::from(c0 > (c1 - f1 as FastSint));
-            sa[m as usize] = (i - 2) as SaSint;
+            sa[(m - omp_block_start) as usize] = (i - 2) as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index4((c1 as SaSint & SAINT_MAX) as usize, f1 + f1 + f0)] += 1;
 
@@ -1143,7 +1121,7 @@ pub fn count_and_gather_lms_suffixes_32s_4k(
             c0 = t[i as usize] as FastSint;
             f1 = f0;
             f0 = usize::from(c0 > (c1 - f1 as FastSint));
-            sa[m as usize] = (i + 1) as SaSint;
+            sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index4((c1 as SaSint & SAINT_MAX) as usize, f1 + f1 + f0)] += 1;
             i -= 1;
@@ -1155,7 +1133,7 @@ pub fn count_and_gather_lms_suffixes_32s_4k(
             -1
         };
         f1 = usize::from(c1 > (c0 - f0 as FastSint));
-        sa[m as usize] = (i + 1) as SaSint;
+        sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
         m -= (f1 & !f0) as FastSint;
         buckets[buckets_index4((c0 as SaSint & SAINT_MAX) as usize, f0 + f0 + f1)] += 1;
     }
@@ -1164,8 +1142,7 @@ pub fn count_and_gather_lms_suffixes_32s_4k(
 }
 
 /// Internal helper: count and gather lms suffixes 32s 2k.
-#[doc(hidden)]
-pub fn count_and_gather_lms_suffixes_32s_2k(
+fn count_and_gather_lms_suffixes_32s_2k(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -1206,32 +1183,30 @@ pub fn count_and_gather_lms_suffixes_32s_2k(
                 let idx = i - prefetch_distance - lookahead;
                 if idx >= 0 {
                     let symbol = t[idx as usize] as SaSint & SAINT_MAX;
-                    libsais_prefetchw(
-                        buckets_ptr.wrapping_add(buckets_index4(symbol as usize, 0)),
-                    );
+                    libsais_prefetchw(buckets_ptr.wrapping_add(buckets_index4(symbol as usize, 0)));
                 }
             }
             c1 = t[i as usize] as FastSint;
             f1 = usize::from(c1 > (c0 - f0 as FastSint));
-            sa[m as usize] = (i + 1) as SaSint;
+            sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
             m -= (f1 & !f0) as FastSint;
             buckets[buckets_index2((c0 as SaSint & SAINT_MAX) as usize, f1 & !f0)] += 1;
 
             c0 = t[(i - 1) as usize] as FastSint;
             f0 = usize::from(c0 > (c1 - f1 as FastSint));
-            sa[m as usize] = i as SaSint;
+            sa[(m - omp_block_start) as usize] = i as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index2((c1 as SaSint & SAINT_MAX) as usize, f0 & !f1)] += 1;
 
             c1 = t[(i - 2) as usize] as FastSint;
             f1 = usize::from(c1 > (c0 - f0 as FastSint));
-            sa[m as usize] = (i - 1) as SaSint;
+            sa[(m - omp_block_start) as usize] = (i - 1) as SaSint;
             m -= (f1 & !f0) as FastSint;
             buckets[buckets_index2((c0 as SaSint & SAINT_MAX) as usize, f1 & !f0)] += 1;
 
             c0 = t[(i - 3) as usize] as FastSint;
             f0 = usize::from(c0 > (c1 - f1 as FastSint));
-            sa[m as usize] = (i - 2) as SaSint;
+            sa[(m - omp_block_start) as usize] = (i - 2) as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index2((c1 as SaSint & SAINT_MAX) as usize, f0 & !f1)] += 1;
 
@@ -1244,7 +1219,7 @@ pub fn count_and_gather_lms_suffixes_32s_2k(
             c0 = t[i as usize] as FastSint;
             f1 = f0;
             f0 = usize::from(c0 > (c1 - f1 as FastSint));
-            sa[m as usize] = (i + 1) as SaSint;
+            sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index2((c1 as SaSint & SAINT_MAX) as usize, f0 & !f1)] += 1;
             i -= 1;
@@ -1256,7 +1231,7 @@ pub fn count_and_gather_lms_suffixes_32s_2k(
             -1
         };
         f1 = usize::from(c1 > (c0 - f0 as FastSint));
-        sa[m as usize] = (i + 1) as SaSint;
+        sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
         m -= (f1 & !f0) as FastSint;
         buckets[buckets_index2((c0 as SaSint & SAINT_MAX) as usize, f1 & !f0)] += 1;
     }
@@ -1265,8 +1240,7 @@ pub fn count_and_gather_lms_suffixes_32s_2k(
 }
 
 /// Internal helper: count and gather compacted lms suffixes 32s 2k.
-#[doc(hidden)]
-pub fn count_and_gather_compacted_lms_suffixes_32s_2k(
+fn count_and_gather_compacted_lms_suffixes_32s_2k(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -1281,11 +1255,11 @@ pub fn count_and_gather_compacted_lms_suffixes_32s_2k(
     let block_start =
         usize::try_from(omp_block_start).expect("omp_block_start must be non-negative");
     let block_size = usize::try_from(omp_block_size).expect("omp_block_size must be non-negative");
-    let mut m = block_start + block_size - 1;
+    let mut m = (block_start + block_size) as FastSint - 1;
 
     if omp_block_size > 0 {
-        let mut j = m + 1;
-        let mut c0 = t[m] as FastSint;
+        let mut j = m as usize + 1;
+        let mut c0 = t[m as usize] as FastSint;
         let mut c1 = -1;
 
         while j < n_usize {
@@ -1298,32 +1272,32 @@ pub fn count_and_gather_compacted_lms_suffixes_32s_2k(
 
         let mut f0 = usize::from(c0 >= c1);
         let mut f1: usize;
-        let mut i = m as FastSint - 1;
+        let mut i = m - 1;
         let limit = block_start as FastSint + 3;
 
         while i >= limit {
             c1 = t[i as usize] as FastSint;
             f1 = usize::from(c1 > (c0 - f0 as FastSint));
-            sa[m] = (i + 1) as SaSint;
-            m -= f1 & !f0 & usize::from(c0 >= 0);
+            sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
+            m -= (f1 & !f0 & usize::from(c0 >= 0)) as FastSint;
             buckets[buckets_index2((c0 as SaSint & SAINT_MAX) as usize, f1 & !f0)] += 1;
 
             c0 = t[(i - 1) as usize] as FastSint;
             f0 = usize::from(c0 > (c1 - f1 as FastSint));
-            sa[m] = i as SaSint;
-            m -= f0 & !f1 & usize::from(c1 >= 0);
+            sa[(m - omp_block_start) as usize] = i as SaSint;
+            m -= (f0 & !f1 & usize::from(c1 >= 0)) as FastSint;
             buckets[buckets_index2((c1 as SaSint & SAINT_MAX) as usize, f0 & !f1)] += 1;
 
             c1 = t[(i - 2) as usize] as FastSint;
             f1 = usize::from(c1 > (c0 - f0 as FastSint));
-            sa[m] = (i - 1) as SaSint;
-            m -= f1 & !f0 & usize::from(c0 >= 0);
+            sa[(m - omp_block_start) as usize] = (i - 1) as SaSint;
+            m -= (f1 & !f0 & usize::from(c0 >= 0)) as FastSint;
             buckets[buckets_index2((c0 as SaSint & SAINT_MAX) as usize, f1 & !f0)] += 1;
 
             c0 = t[(i - 3) as usize] as FastSint;
             f0 = usize::from(c0 > (c1 - f1 as FastSint));
-            sa[m] = (i - 2) as SaSint;
-            m -= f0 & !f1 & usize::from(c1 >= 0);
+            sa[(m - omp_block_start) as usize] = (i - 2) as SaSint;
+            m -= (f0 & !f1 & usize::from(c1 >= 0)) as FastSint;
             buckets[buckets_index2((c1 as SaSint & SAINT_MAX) as usize, f0 & !f1)] += 1;
 
             i -= 4;
@@ -1335,8 +1309,8 @@ pub fn count_and_gather_compacted_lms_suffixes_32s_2k(
             c0 = t[i as usize] as FastSint;
             f1 = f0;
             f0 = usize::from(c0 > (c1 - f1 as FastSint));
-            sa[m] = (i + 1) as SaSint;
-            m -= f0 & !f1 & usize::from(c1 >= 0);
+            sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
+            m -= (f0 & !f1 & usize::from(c1 >= 0)) as FastSint;
             buckets[buckets_index2((c1 as SaSint & SAINT_MAX) as usize, f0 & !f1)] += 1;
             i -= 1;
         }
@@ -1347,17 +1321,16 @@ pub fn count_and_gather_compacted_lms_suffixes_32s_2k(
             -1
         };
         f1 = usize::from(c1 > (c0 - f0 as FastSint));
-        sa[m] = (i + 1) as SaSint;
-        m -= f1 & !f0 & usize::from(c0 >= 0);
+        sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
+        m -= (f1 & !f0 & usize::from(c0 >= 0)) as FastSint;
         buckets[buckets_index2((c0 as SaSint & SAINT_MAX) as usize, f1 & !f0)] += 1;
     }
 
-    (block_start + block_size - 1 - m) as SaSint
+    ((block_start + block_size) as FastSint - 1 - m) as SaSint
 }
 
 /// Internal helper: get bucket stride.
-#[doc(hidden)]
-pub fn get_bucket_stride(
+fn get_bucket_stride(
     free_space: FastSint,
     bucket_size: FastSint,
     num_buckets: FastSint,
@@ -1374,8 +1347,8 @@ pub fn get_bucket_stride(
 }
 
 /// Internal helper: count and gather lms suffixes 32s 4k nofs (OpenMP variant).
-#[doc(hidden)]
-pub fn count_and_gather_lms_suffixes_32s_4k_nofs_omp(
+#[cfg(all(test, feature = "upstream-c"))]
+fn count_and_gather_lms_suffixes_32s_4k_nofs_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -1397,8 +1370,8 @@ pub fn count_and_gather_lms_suffixes_32s_4k_nofs_omp(
 }
 
 /// Internal helper: count and gather lms suffixes 32s 2k nofs (OpenMP variant).
-#[doc(hidden)]
-pub fn count_and_gather_lms_suffixes_32s_2k_nofs_omp(
+#[cfg(all(test, feature = "upstream-c"))]
+fn count_and_gather_lms_suffixes_32s_2k_nofs_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -1420,8 +1393,7 @@ pub fn count_and_gather_lms_suffixes_32s_2k_nofs_omp(
 }
 
 /// Internal helper: count and gather compacted lms suffixes 32s 2k nofs (OpenMP variant).
-#[doc(hidden)]
-pub fn count_and_gather_compacted_lms_suffixes_32s_2k_nofs_omp(
+fn count_and_gather_compacted_lms_suffixes_32s_2k_nofs_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -1443,8 +1415,7 @@ pub fn count_and_gather_compacted_lms_suffixes_32s_2k_nofs_omp(
 }
 
 /// Internal helper: count and gather lms suffixes 32s 4k fs (OpenMP variant).
-#[doc(hidden)]
-pub fn count_and_gather_lms_suffixes_32s_4k_fs_omp(
+fn count_and_gather_lms_suffixes_32s_4k_fs_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -1501,14 +1472,16 @@ pub fn count_and_gather_lms_suffixes_32s_4k_fs_omp(
                     let workspace_start = workspace_end - bucket_size_usize;
                     // SAFETY: disjoint sa[omp_block_start..omp_block_start+omp_block_size]
                     // and workspace[workspace_start..workspace_end] per thread.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    let workspace = unsafe { ws_ptr.as_slice() };
+                    let sa = unsafe {
+                        sa_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size)
+                    };
+                    let workspace = unsafe { ws_ptr.slice_mut(workspace_start..workspace_end) };
                     let count = count_and_gather_lms_suffixes_32s_4k(
                         t,
                         sa,
                         n,
                         k,
-                        &mut workspace[workspace_start..workspace_end],
+                        workspace,
                         omp_block_start as FastSint,
                         omp_block_size as FastSint,
                     );
@@ -1537,25 +1510,27 @@ pub fn count_and_gather_lms_suffixes_32s_4k_fs_omp(
     {
         let ws_ptr = SyncMutPtr::new(&mut workspace);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        bucket_size_usize - omp_block_start
-                    };
-                    // SAFETY: accumulate_counts_s32 only writes to bucket00_start..
-                    // bucket00_start+omp_block_size within its slice, and per-thread
-                    // omp_block_start offsets make the absolute write ranges disjoint
-                    // (same shape as the upstream OMP parallel region).
-                    let workspace = unsafe { ws_ptr.as_slice() };
-                    accumulate_counts_s32(
-                        &mut workspace[omp_block_start..],
-                        omp_block_size as FastSint,
-                        bucket_stride,
-                        FastSint::try_from(omp_num_threads + 1)
-                            .expect("thread count must fit FastSint"),
-                    );
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                bucket_size_usize - omp_block_start
+            };
+            // SAFETY: accumulate_counts_s32 only writes to bucket00_start..
+            // bucket00_start+omp_block_size within its slice, and per-thread
+            // omp_block_start offsets make the absolute write ranges disjoint
+            // (same shape as the upstream OMP parallel region).
+            unsafe {
+                accumulate_counts_s32(
+                    &ws_ptr,
+                    omp_block_start,
+                    omp_block_size as FastSint,
+                    bucket_stride,
+                    FastSint::try_from(omp_num_threads + 1)
+                        .expect("thread count must fit FastSint"),
+                );
+            }
+        });
     }
 
     let accumulated_start = omp_num_threads * bucket_stride_usize;
@@ -1565,8 +1540,7 @@ pub fn count_and_gather_lms_suffixes_32s_4k_fs_omp(
 }
 
 /// Internal helper: count and gather lms suffixes 32s 2k fs (OpenMP variant).
-#[doc(hidden)]
-pub fn count_and_gather_lms_suffixes_32s_2k_fs_omp(
+fn count_and_gather_lms_suffixes_32s_2k_fs_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -1622,14 +1596,16 @@ pub fn count_and_gather_lms_suffixes_32s_2k_fs_omp(
                     let workspace_end = workspace_len - omp_thread_num * bucket_stride_usize;
                     let workspace_start = workspace_end - bucket_size_usize;
                     // SAFETY: disjoint sa block + disjoint workspace sub-range per thread.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    let workspace = unsafe { ws_ptr.as_slice() };
+                    let sa = unsafe {
+                        sa_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size)
+                    };
+                    let workspace = unsafe { ws_ptr.slice_mut(workspace_start..workspace_end) };
                     let count = count_and_gather_lms_suffixes_32s_2k(
                         t,
                         sa,
                         n,
                         k,
-                        &mut workspace[workspace_start..workspace_end],
+                        workspace,
                         omp_block_start as FastSint,
                         omp_block_size as FastSint,
                     );
@@ -1657,22 +1633,24 @@ pub fn count_and_gather_lms_suffixes_32s_2k_fs_omp(
     {
         let ws_ptr = SyncMutPtr::new(&mut workspace);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        bucket_size_usize - omp_block_start
-                    };
-                    // SAFETY: disjoint absolute write ranges via per-thread omp_block_start.
-                    let workspace = unsafe { ws_ptr.as_slice() };
-                    accumulate_counts_s32(
-                        &mut workspace[omp_block_start..],
-                        omp_block_size as FastSint,
-                        bucket_stride,
-                        FastSint::try_from(omp_num_threads + 1)
-                            .expect("thread count must fit FastSint"),
-                    );
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                bucket_size_usize - omp_block_start
+            };
+            // SAFETY: disjoint absolute write ranges via per-thread omp_block_start.
+            unsafe {
+                accumulate_counts_s32(
+                    &ws_ptr,
+                    omp_block_start,
+                    omp_block_size as FastSint,
+                    bucket_stride,
+                    FastSint::try_from(omp_num_threads + 1)
+                        .expect("thread count must fit FastSint"),
+                );
+            }
+        });
     }
 
     let accumulated_start = omp_num_threads * bucket_stride_usize;
@@ -1682,8 +1660,7 @@ pub fn count_and_gather_lms_suffixes_32s_2k_fs_omp(
 }
 
 /// Internal helper: count and gather compacted lms suffixes 32s 2k fs (OpenMP variant).
-#[doc(hidden)]
-pub fn count_and_gather_compacted_lms_suffixes_32s_2k_fs_omp(
+fn count_and_gather_compacted_lms_suffixes_32s_2k_fs_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -1734,37 +1711,38 @@ pub fn count_and_gather_compacted_lms_suffixes_32s_2k_fs_omp(
         let ws_ptr = SyncMutPtr::new(&mut workspace);
         let state_ptr = SyncMutPtr::new(thread_state);
         for_each_thread(thread_count, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < thread_count {
-                        omp_block_stride
-                    } else {
-                        n_usize - omp_block_start
-                    };
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < thread_count {
+                omp_block_stride
+            } else {
+                n_usize - omp_block_start
+            };
 
-                    let workspace_end = workspace_len - omp_thread_num * bucket_stride_usize;
-                    let workspace_start = workspace_end - bucket_size;
-                    // SAFETY: per-thread block_start partitions sa[n_usize..] into disjoint ranges,
-                    // workspace[workspace_start..workspace_end] is unique per thread, and only
-                    // thread_state[omp_thread_num] is touched (disjoint per thread).
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    let workspace = unsafe { ws_ptr.as_slice() };
-                    let count = count_and_gather_compacted_lms_suffixes_32s_2k(
-                        t,
-                        &mut sa[n_usize..],
-                        n,
-                        k,
-                        &mut workspace[workspace_start..workspace_end],
-                        omp_block_start as FastSint,
-                        omp_block_size as FastSint,
-                    );
+            let workspace_end = workspace_len - omp_thread_num * bucket_stride_usize;
+            let workspace_start = workspace_end - bucket_size;
+            // SAFETY: per-thread block_start partitions sa[n_usize..] into disjoint ranges,
+            // workspace[workspace_start..workspace_end] is unique per thread, and only
+            // thread_state[omp_thread_num] is touched (disjoint per thread).
+            let start = n_usize + omp_block_start;
+            let sa = unsafe { sa_ptr.slice_mut(start..start + omp_block_size) };
+            let workspace = unsafe { ws_ptr.slice_mut(workspace_start..workspace_end) };
+            let count = count_and_gather_compacted_lms_suffixes_32s_2k(
+                t,
+                sa,
+                n,
+                k,
+                workspace,
+                omp_block_start as FastSint,
+                omp_block_size as FastSint,
+            );
 
-                    if omp_thread_num < usable_thread_state_len {
-                        let states = unsafe { state_ptr.as_slice() };
-                        states[omp_thread_num].position =
-                            (omp_block_start + omp_block_size) as FastSint;
-                        states[omp_thread_num].count = count as FastSint;
-                    }
-                });
+            if omp_thread_num < usable_thread_state_len {
+                let state =
+                    &mut unsafe { state_ptr.slice_mut(omp_thread_num..omp_thread_num + 1) }[0];
+                state.position = (omp_block_start + omp_block_size) as FastSint;
+                state.count = count as FastSint;
+            }
+        });
     }
 
     let mut m = 0usize;
@@ -1787,21 +1765,23 @@ pub fn count_and_gather_compacted_lms_suffixes_32s_2k_fs_omp(
     {
         let ws_ptr = SyncMutPtr::new(&mut workspace);
         for_each_thread(accumulation_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < accumulation_threads {
-                        omp_block_stride
-                    } else {
-                        bucket_size - omp_block_start
-                    };
-                    // SAFETY: disjoint absolute write ranges via per-thread omp_block_start.
-                    let workspace = unsafe { ws_ptr.as_slice() };
-                    accumulate_counts_s32(
-                        &mut workspace[omp_block_start..],
-                        omp_block_size as FastSint,
-                        bucket_stride,
-                        FastSint::try_from(thread_count).expect("thread count must fit FastSint"),
-                    );
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < accumulation_threads {
+                omp_block_stride
+            } else {
+                bucket_size - omp_block_start
+            };
+            // SAFETY: disjoint absolute write ranges via per-thread omp_block_start.
+            unsafe {
+                accumulate_counts_s32(
+                    &ws_ptr,
+                    omp_block_start,
+                    omp_block_size as FastSint,
+                    bucket_stride,
+                    FastSint::try_from(thread_count).expect("thread count must fit FastSint"),
+                );
+            }
+        });
     }
     let accumulated_start = (accumulation_threads - 1) * bucket_stride_usize;
     buckets[..bucket_size]
@@ -1809,8 +1789,7 @@ pub fn count_and_gather_compacted_lms_suffixes_32s_2k_fs_omp(
 }
 
 /// Internal helper: count and gather lms suffixes 32s 4k (OpenMP variant).
-#[doc(hidden)]
-pub fn count_and_gather_lms_suffixes_32s_4k_omp(
+fn count_and_gather_lms_suffixes_32s_4k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -1856,8 +1835,7 @@ pub fn count_and_gather_lms_suffixes_32s_4k_omp(
 }
 
 /// Internal helper: count and gather lms suffixes 32s 2k (OpenMP variant).
-#[doc(hidden)]
-pub fn count_and_gather_lms_suffixes_32s_2k_omp(
+fn count_and_gather_lms_suffixes_32s_2k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -1903,8 +1881,7 @@ pub fn count_and_gather_lms_suffixes_32s_2k_omp(
 }
 
 /// Internal helper: count and gather compacted lms suffixes 32s 2k (OpenMP variant).
-#[doc(hidden)]
-pub fn count_and_gather_compacted_lms_suffixes_32s_2k_omp(
+fn count_and_gather_compacted_lms_suffixes_32s_2k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -1944,8 +1921,7 @@ pub fn count_and_gather_compacted_lms_suffixes_32s_2k_omp(
 }
 
 /// Internal helper: count suffixes 32s.
-#[doc(hidden)]
-pub fn count_suffixes_32s(t: &[SaSint], n: SaSint, k: SaSint, buckets: &mut [SaSint]) {
+fn count_suffixes_32s(t: &[SaSint], n: SaSint, k: SaSint, buckets: &mut [SaSint]) {
     let n_usize = usize::try_from(n).expect("n must be non-negative");
     let k_usize = usize::try_from(k).expect("k must be non-negative");
     buckets[..k_usize].fill(0);
@@ -1972,8 +1948,7 @@ pub fn count_suffixes_32s(t: &[SaSint], n: SaSint, k: SaSint, buckets: &mut [SaS
 }
 
 /// Internal helper: initialize buckets start and end 8u.
-#[doc(hidden)]
-pub fn initialize_buckets_start_and_end_8u(
+fn initialize_buckets_start_and_end_8u(
     buckets: &mut [SaSint],
     freq: Option<&mut [SaSint]>,
 ) -> SaSint {
@@ -2014,8 +1989,7 @@ pub fn initialize_buckets_start_and_end_8u(
 }
 
 /// Internal helper: initialize buckets start and end 32s 6k.
-#[doc(hidden)]
-pub fn initialize_buckets_start_and_end_32s_6k(k: SaSint, buckets: &mut [SaSint]) {
+fn initialize_buckets_start_and_end_32s_6k(k: SaSint, buckets: &mut [SaSint]) {
     let k_usize = usize::try_from(k).expect("k must be non-negative");
     let start_offset = 4 * k_usize;
     let end_offset = 5 * k_usize;
@@ -2029,8 +2003,7 @@ pub fn initialize_buckets_start_and_end_32s_6k(k: SaSint, buckets: &mut [SaSint]
 }
 
 /// Internal helper: initialize buckets start and end 32s 4k.
-#[doc(hidden)]
-pub fn initialize_buckets_start_and_end_32s_4k(k: SaSint, buckets: &mut [SaSint]) {
+fn initialize_buckets_start_and_end_32s_4k(k: SaSint, buckets: &mut [SaSint]) {
     let k_usize = usize::try_from(k).expect("k must be non-negative");
     let start_offset = 2 * k_usize;
     let end_offset = 3 * k_usize;
@@ -2044,8 +2017,7 @@ pub fn initialize_buckets_start_and_end_32s_4k(k: SaSint, buckets: &mut [SaSint]
 }
 
 /// Internal helper: initialize buckets end 32s 2k.
-#[doc(hidden)]
-pub fn initialize_buckets_end_32s_2k(k: SaSint, buckets: &mut [SaSint]) {
+fn initialize_buckets_end_32s_2k(k: SaSint, buckets: &mut [SaSint]) {
     let k_usize = usize::try_from(k).expect("k must be non-negative");
     let mut sum0 = 0;
     for j in 0..k_usize {
@@ -2056,8 +2028,7 @@ pub fn initialize_buckets_end_32s_2k(k: SaSint, buckets: &mut [SaSint]) {
 }
 
 /// Internal helper: initialize buckets start and end 32s 2k.
-#[doc(hidden)]
-pub fn initialize_buckets_start_and_end_32s_2k(k: SaSint, buckets: &mut [SaSint]) {
+fn initialize_buckets_start_and_end_32s_2k(k: SaSint, buckets: &mut [SaSint]) {
     let k_usize = usize::try_from(k).expect("k must be non-negative");
     for j in 0..k_usize {
         let i = buckets_index2(j, 0);
@@ -2070,8 +2041,7 @@ pub fn initialize_buckets_start_and_end_32s_2k(k: SaSint, buckets: &mut [SaSint]
 }
 
 /// Internal helper: initialize buckets start 32s 1k.
-#[doc(hidden)]
-pub fn initialize_buckets_start_32s_1k(k: SaSint, buckets: &mut [SaSint]) {
+fn initialize_buckets_start_32s_1k(k: SaSint, buckets: &mut [SaSint]) {
     let k_usize = usize::try_from(k).expect("k must be non-negative");
     let mut sum = 0;
     for bucket in buckets.iter_mut().take(k_usize) {
@@ -2082,8 +2052,7 @@ pub fn initialize_buckets_start_32s_1k(k: SaSint, buckets: &mut [SaSint]) {
 }
 
 /// Internal helper: initialize buckets end 32s 1k.
-#[doc(hidden)]
-pub fn initialize_buckets_end_32s_1k(k: SaSint, buckets: &mut [SaSint]) {
+fn initialize_buckets_end_32s_1k(k: SaSint, buckets: &mut [SaSint]) {
     let k_usize = usize::try_from(k).expect("k must be non-negative");
     let mut sum = 0;
     for bucket in buckets.iter_mut().take(k_usize) {
@@ -2093,8 +2062,7 @@ pub fn initialize_buckets_end_32s_1k(k: SaSint, buckets: &mut [SaSint]) {
 }
 
 /// Internal helper: initialize buckets for lms suffixes radix sort 8u.
-#[doc(hidden)]
-pub fn initialize_buckets_for_lms_suffixes_radix_sort_8u(
+fn initialize_buckets_for_lms_suffixes_radix_sort_8u(
     t: &[u8],
     buckets: &mut [SaSint],
     mut first_lms_suffix: SaSint,
@@ -2130,8 +2098,7 @@ pub fn initialize_buckets_for_lms_suffixes_radix_sort_8u(
 }
 
 /// Internal helper: initialize buckets for lms suffixes radix sort 32s 2k.
-#[doc(hidden)]
-pub fn initialize_buckets_for_lms_suffixes_radix_sort_32s_2k(
+fn initialize_buckets_for_lms_suffixes_radix_sort_32s_2k(
     t: &[SaSint],
     k: SaSint,
     buckets: &mut [SaSint],
@@ -2153,8 +2120,7 @@ pub fn initialize_buckets_for_lms_suffixes_radix_sort_32s_2k(
 }
 
 /// Internal helper: initialize buckets for lms suffixes radix sort 32s 6k.
-#[doc(hidden)]
-pub fn initialize_buckets_for_lms_suffixes_radix_sort_32s_6k(
+fn initialize_buckets_for_lms_suffixes_radix_sort_32s_6k(
     t: &[SaSint],
     k: SaSint,
     buckets: &mut [SaSint],
@@ -2188,8 +2154,7 @@ pub fn initialize_buckets_for_lms_suffixes_radix_sort_32s_6k(
 }
 
 /// Internal helper: initialize buckets for radix and partial sorting 32s 4k.
-#[doc(hidden)]
-pub fn initialize_buckets_for_radix_and_partial_sorting_32s_4k(
+fn initialize_buckets_for_radix_and_partial_sorting_32s_4k(
     t: &[SaSint],
     k: SaSint,
     buckets: &mut [SaSint],
@@ -2215,10 +2180,11 @@ pub fn initialize_buckets_for_radix_and_partial_sorting_32s_4k(
 }
 
 /// Internal helper: radix sort lms suffixes 8u.
-#[doc(hidden)]
-pub fn radix_sort_lms_suffixes_8u(
+// SAFETY requirement: the caller owns the worker's output slots, and
+// any inputs outside those slots have no concurrent writer.
+unsafe fn radix_sort_lms_suffixes_8u(
     t: &[u8],
-    sa: &mut [SaSint],
+    sa: &SyncMutPtr<'_, SaSint>,
     induction_bucket: &mut [SaSint],
     omp_block_start: FastSint,
     omp_block_size: FastSint,
@@ -2234,45 +2200,44 @@ pub fn radix_sort_lms_suffixes_8u(
         for lookahead in 0..4 {
             let idx = i - prefetch_distance - lookahead;
             if idx >= 0 {
-                libsais_prefetchr(t_ptr.wrapping_offset(sa[idx as usize] as isize));
+                libsais_prefetchr(t_ptr.wrapping_offset(unsafe { sa.read(idx as usize) } as isize));
             }
         }
-        let p0 = sa[i as usize];
+        let p0 = unsafe { sa.read(i as usize) };
         let idx0 = buckets_index2(t[p0 as usize] as usize, 0);
         induction_bucket[idx0] -= 1;
-        sa[induction_bucket[idx0] as usize] = p0;
+        unsafe { sa.write(induction_bucket[idx0] as usize, p0) };
 
-        let p1 = sa[(i - 1) as usize];
+        let p1 = unsafe { sa.read((i - 1) as usize) };
         let idx1 = buckets_index2(t[p1 as usize] as usize, 0);
         induction_bucket[idx1] -= 1;
-        sa[induction_bucket[idx1] as usize] = p1;
+        unsafe { sa.write(induction_bucket[idx1] as usize, p1) };
 
-        let p2 = sa[(i - 2) as usize];
+        let p2 = unsafe { sa.read((i - 2) as usize) };
         let idx2 = buckets_index2(t[p2 as usize] as usize, 0);
         induction_bucket[idx2] -= 1;
-        sa[induction_bucket[idx2] as usize] = p2;
+        unsafe { sa.write(induction_bucket[idx2] as usize, p2) };
 
-        let p3 = sa[(i - 3) as usize];
+        let p3 = unsafe { sa.read((i - 3) as usize) };
         let idx3 = buckets_index2(t[p3 as usize] as usize, 0);
         induction_bucket[idx3] -= 1;
-        sa[induction_bucket[idx3] as usize] = p3;
+        unsafe { sa.write(induction_bucket[idx3] as usize, p3) };
 
         i -= 4;
     }
 
     j -= prefetch_distance + 3;
     while i >= j {
-        let p = sa[i as usize];
+        let p = unsafe { sa.read(i as usize) };
         let idx = buckets_index2(t[p as usize] as usize, 0);
         induction_bucket[idx] -= 1;
-        sa[induction_bucket[idx] as usize] = p;
+        unsafe { sa.write(induction_bucket[idx] as usize, p) };
         i -= 1;
     }
 }
 
 /// Internal helper: radix sort lms suffixes 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn radix_sort_lms_suffixes_8u_omp(
+fn radix_sort_lms_suffixes_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     n: SaSint,
@@ -2296,13 +2261,15 @@ pub fn radix_sort_lms_suffixes_8u_omp(
     };
 
     if omp_num_threads == 1 {
-        radix_sort_lms_suffixes_8u(
-            t,
-            sa,
-            &mut buckets[4 * ALPHABET_SIZE..],
-            n as FastSint - m as FastSint + 1,
-            m as FastSint - 1,
-        );
+        unsafe {
+            radix_sort_lms_suffixes_8u(
+                t,
+                &SyncMutPtr::new(sa),
+                &mut buckets[4 * ALPHABET_SIZE..],
+                n as FastSint - m as FastSint + 1,
+                m as FastSint - 1,
+            )
+        };
         return;
     }
 
@@ -2347,21 +2314,22 @@ pub fn radix_sort_lms_suffixes_8u_omp(
                 // SAFETY: each thread writes only to its own disjoint slice of sa,
                 // determined by `n - omp_block_start` and `omp_block_size`, matching
                 // the C version's omp_block partitioning.
-                let sa = unsafe { sa_ptr.as_slice() };
-                radix_sort_lms_suffixes_8u(
-                    t,
-                    sa,
-                    &mut state.buckets,
-                    n as FastSint - omp_block_start,
-                    omp_block_size,
-                );
+                let sa = &sa_ptr;
+                unsafe {
+                    radix_sort_lms_suffixes_8u(
+                        t,
+                        sa,
+                        &mut state.buckets,
+                        n as FastSint - omp_block_start,
+                        omp_block_size,
+                    )
+                };
             });
     });
 }
 
 /// Internal helper: radix sort lms suffixes 32s 6k.
-#[doc(hidden)]
-pub fn radix_sort_lms_suffixes_32s_6k(
+fn radix_sort_lms_suffixes_32s_6k(
     t: &[SaSint],
     sa: &mut [SaSint],
     induction_bucket: &mut [SaSint],
@@ -2407,8 +2375,7 @@ pub fn radix_sort_lms_suffixes_32s_6k(
 }
 
 /// Internal helper: radix sort lms suffixes 32s 2k.
-#[doc(hidden)]
-pub fn radix_sort_lms_suffixes_32s_2k(
+fn radix_sort_lms_suffixes_32s_2k(
     t: &[SaSint],
     sa: &mut [SaSint],
     induction_bucket: &mut [SaSint],
@@ -2454,8 +2421,7 @@ pub fn radix_sort_lms_suffixes_32s_2k(
 }
 
 /// Internal helper: radix sort lms suffixes 32s block gather.
-#[doc(hidden)]
-pub fn radix_sort_lms_suffixes_32s_block_gather(
+fn radix_sort_lms_suffixes_32s_block_gather(
     t: &[SaSint],
     sa: &[SaSint],
     cache: &mut [ThreadCache],
@@ -2487,8 +2453,7 @@ pub fn radix_sort_lms_suffixes_32s_block_gather(
 }
 
 /// Internal helper: radix sort lms suffixes 32s 6k block sort.
-#[doc(hidden)]
-pub fn radix_sort_lms_suffixes_32s_6k_block_sort(
+fn radix_sort_lms_suffixes_32s_6k_block_sort(
     induction_bucket: &mut [SaSint],
     cache: &mut [ThreadCache],
     omp_block_start: FastSint,
@@ -2519,8 +2484,7 @@ pub fn radix_sort_lms_suffixes_32s_6k_block_sort(
 }
 
 /// Internal helper: radix sort lms suffixes 32s 2k block sort.
-#[doc(hidden)]
-pub fn radix_sort_lms_suffixes_32s_2k_block_sort(
+fn radix_sort_lms_suffixes_32s_2k_block_sort(
     induction_bucket: &mut [SaSint],
     cache: &mut [ThreadCache],
     omp_block_start: FastSint,
@@ -2551,8 +2515,7 @@ pub fn radix_sort_lms_suffixes_32s_2k_block_sort(
 }
 
 /// Internal helper: radix sort lms suffixes 32s 6k block (OpenMP variant).
-#[doc(hidden)]
-pub fn radix_sort_lms_suffixes_32s_6k_block_omp(
+fn radix_sort_lms_suffixes_32s_6k_block_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     induction_bucket: &mut [SaSint],
@@ -2577,24 +2540,26 @@ pub fn radix_sort_lms_suffixes_32s_6k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(threads_usize, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < threads_usize {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    if omp_block_size > 0 {
-                        // SAFETY: disjoint cache range per thread.
-                        let cache = unsafe { cache_ptr.as_slice() };
-                        radix_sort_lms_suffixes_32s_block_gather(
-                            t_ro,
-                            sa_ro,
-                            &mut cache[omp_block_start..],
-                            block_start + omp_block_start as FastSint,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < threads_usize {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            if omp_block_size > 0 {
+                // SAFETY: disjoint cache range per thread.
+                let cache = unsafe {
+                    cache_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size)
+                };
+                radix_sort_lms_suffixes_32s_block_gather(
+                    t_ro,
+                    sa_ro,
+                    cache,
+                    block_start + omp_block_start as FastSint,
+                    omp_block_size as FastSint,
+                );
+            }
+        });
     }
 
     radix_sort_lms_suffixes_32s_6k_block_sort(induction_bucket, cache, block_start, block_size);
@@ -2603,29 +2568,29 @@ pub fn radix_sort_lms_suffixes_32s_6k_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ro: &[ThreadCache] = cache;
         for_each_thread(threads_usize, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < threads_usize {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    if omp_block_size > 0 {
-                        // SAFETY: per-thread sa writes go to distinct symbol-indexed positions.
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        place_cached_suffixes(
-                            sa,
-                            &cache_ro[omp_block_start..],
-                            0,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < threads_usize {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            if omp_block_size > 0 {
+                // SAFETY: per-thread sa writes go to distinct symbol-indexed positions.
+                unsafe {
+                    place_cached_suffixes(
+                        sa_ptr.as_ptr(),
+                        &cache_ro[omp_block_start..],
+                        0,
+                        omp_block_size as FastSint,
+                    );
+                }
+            }
+        });
     }
 }
 
 /// Internal helper: radix sort lms suffixes 32s 2k block (OpenMP variant).
-#[doc(hidden)]
-pub fn radix_sort_lms_suffixes_32s_2k_block_omp(
+fn radix_sort_lms_suffixes_32s_2k_block_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     induction_bucket: &mut [SaSint],
@@ -2650,24 +2615,26 @@ pub fn radix_sort_lms_suffixes_32s_2k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(threads_usize, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < threads_usize {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    if omp_block_size > 0 {
-                        // SAFETY: disjoint cache range per thread.
-                        let cache = unsafe { cache_ptr.as_slice() };
-                        radix_sort_lms_suffixes_32s_block_gather(
-                            t_ro,
-                            sa_ro,
-                            &mut cache[omp_block_start..],
-                            block_start + omp_block_start as FastSint,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < threads_usize {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            if omp_block_size > 0 {
+                // SAFETY: disjoint cache range per thread.
+                let cache = unsafe {
+                    cache_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size)
+                };
+                radix_sort_lms_suffixes_32s_block_gather(
+                    t_ro,
+                    sa_ro,
+                    cache,
+                    block_start + omp_block_start as FastSint,
+                    omp_block_size as FastSint,
+                );
+            }
+        });
     }
 
     radix_sort_lms_suffixes_32s_2k_block_sort(induction_bucket, cache, block_start, block_size);
@@ -2676,29 +2643,29 @@ pub fn radix_sort_lms_suffixes_32s_2k_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ro: &[ThreadCache] = cache;
         for_each_thread(threads_usize, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < threads_usize {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    if omp_block_size > 0 {
-                        // SAFETY: per-thread sa writes go to distinct symbol-indexed positions.
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        place_cached_suffixes(
-                            sa,
-                            &cache_ro[omp_block_start..],
-                            0,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < threads_usize {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            if omp_block_size > 0 {
+                // SAFETY: per-thread sa writes go to distinct symbol-indexed positions.
+                unsafe {
+                    place_cached_suffixes(
+                        sa_ptr.as_ptr(),
+                        &cache_ro[omp_block_start..],
+                        0,
+                        omp_block_size as FastSint,
+                    );
+                }
+            }
+        });
     }
 }
 
 /// Internal helper: radix sort lms suffixes 32s 6k (OpenMP variant).
-#[doc(hidden)]
-pub fn radix_sort_lms_suffixes_32s_6k_omp(
+fn radix_sort_lms_suffixes_32s_6k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -2741,8 +2708,7 @@ pub fn radix_sort_lms_suffixes_32s_6k_omp(
 }
 
 /// Internal helper: radix sort lms suffixes 32s 2k (OpenMP variant).
-#[doc(hidden)]
-pub fn radix_sort_lms_suffixes_32s_2k_omp(
+fn radix_sort_lms_suffixes_32s_2k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -2785,8 +2751,7 @@ pub fn radix_sort_lms_suffixes_32s_2k_omp(
 }
 
 /// Internal helper: radix sort lms suffixes 32s 1k.
-#[doc(hidden)]
-pub fn radix_sort_lms_suffixes_32s_1k(
+fn radix_sort_lms_suffixes_32s_1k(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -2863,8 +2828,7 @@ pub fn radix_sort_lms_suffixes_32s_1k(
 }
 
 /// Internal helper: radix sort set markers 32s 6k.
-#[doc(hidden)]
-pub fn radix_sort_set_markers_32s_6k(
+fn radix_sort_set_markers_32s_6k(
     sa: &mut [SaSint],
     induction_bucket: &[SaSint],
     omp_block_start: FastSint,
@@ -2889,8 +2853,7 @@ pub fn radix_sort_set_markers_32s_6k(
 }
 
 /// Internal helper: radix sort set markers 32s 4k.
-#[doc(hidden)]
-pub fn radix_sort_set_markers_32s_4k(
+fn radix_sort_set_markers_32s_4k(
     sa: &mut [SaSint],
     induction_bucket: &[SaSint],
     omp_block_start: FastSint,
@@ -2915,8 +2878,7 @@ pub fn radix_sort_set_markers_32s_4k(
 }
 
 /// Internal helper: radix sort set markers 32s 6k (OpenMP variant).
-#[doc(hidden)]
-pub fn radix_sort_set_markers_32s_6k_omp(
+fn radix_sort_set_markers_32s_6k_omp(
     sa: &mut [SaSint],
     k: SaSint,
     induction_bucket: &[SaSint],
@@ -2938,29 +2900,32 @@ pub fn radix_sort_set_markers_32s_6k_omp(
     {
         let sa_ptr = SyncMutPtr::new(sa);
         for_each_thread(threads_usize, |thread| {
-                let start = thread * stride;
-                let end = if thread + 1 == threads_usize {
-                    last
-                } else {
-                    start + stride
-                };
-                if end > start {
-                    // SAFETY: per-thread disjoint sa[start..end] block.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    radix_sort_set_markers_32s_6k(
-                        sa,
-                        induction_bucket,
-                        start as FastSint,
-                        (end - start) as FastSint,
-                    );
+            let start = thread * stride;
+            let end = if thread + 1 == threads_usize {
+                last
+            } else {
+                start + stride
+            };
+            let mut start = start;
+            while start > 0 && start < end && induction_bucket[start] == induction_bucket[start - 1]
+            {
+                start += 1;
+            }
+            for bucket in start..end {
+                let slot = induction_bucket[bucket] as usize;
+                // SAFETY: ordered bucket starts can repeat only in contiguous runs.
+                // The worker containing the first occurrence owns that destination.
+                unsafe {
+                    let value = sa_ptr.read(slot);
+                    sa_ptr.write(slot, value | SAINT_MIN);
                 }
-            });
+            }
+        });
     }
 }
 
 /// Internal helper: radix sort set markers 32s 4k (OpenMP variant).
-#[doc(hidden)]
-pub fn radix_sort_set_markers_32s_4k_omp(
+fn radix_sort_set_markers_32s_4k_omp(
     sa: &mut [SaSint],
     k: SaSint,
     induction_bucket: &[SaSint],
@@ -2982,29 +2947,34 @@ pub fn radix_sort_set_markers_32s_4k_omp(
     {
         let sa_ptr = SyncMutPtr::new(sa);
         for_each_thread(threads_usize, |thread| {
-                let start = thread * stride;
-                let end = if thread + 1 == threads_usize {
-                    last
-                } else {
-                    start + stride
-                };
-                if end > start {
-                    // SAFETY: per-thread disjoint sa[start..end] block.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    radix_sort_set_markers_32s_4k(
-                        sa,
-                        induction_bucket,
-                        start as FastSint,
-                        (end - start) as FastSint,
-                    );
+            let start = thread * stride;
+            let end = if thread + 1 == threads_usize {
+                last
+            } else {
+                start + stride
+            };
+            let mut start = start;
+            while start > 0
+                && start < end
+                && induction_bucket[2 * start] == induction_bucket[2 * (start - 1)]
+            {
+                start += 1;
+            }
+            for bucket in start..end {
+                let slot = induction_bucket[2 * bucket] as usize;
+                // SAFETY: ordered bucket starts can repeat only in contiguous runs.
+                // The worker containing the first occurrence owns that destination.
+                unsafe {
+                    let value = sa_ptr.read(slot);
+                    sa_ptr.write(slot, value | SUFFIX_GROUP_MARKER);
                 }
-            });
+            }
+        });
     }
 }
 
 /// Internal helper: initialize buckets for partial sorting 8u.
-#[doc(hidden)]
-pub fn initialize_buckets_for_partial_sorting_8u(
+fn initialize_buckets_for_partial_sorting_8u(
     t: &[u8],
     buckets: &mut [SaSint],
     first_lms_suffix: SaSint,
@@ -3027,8 +2997,7 @@ pub fn initialize_buckets_for_partial_sorting_8u(
 }
 
 /// Internal helper: initialize buckets for partial sorting 32s 6k.
-#[doc(hidden)]
-pub fn initialize_buckets_for_partial_sorting_32s_6k(
+fn initialize_buckets_for_partial_sorting_32s_6k(
     t: &[SaSint],
     k: SaSint,
     buckets: &mut [SaSint],
@@ -3087,8 +3056,7 @@ pub fn initialize_buckets_for_partial_sorting_32s_6k(
 }
 
 /// Internal helper: partial sorting scan left to right 8u.
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_8u(
+fn partial_sorting_scan_left_to_right_8u(
     t: &[u8],
     sa: &mut [SaSint],
     buckets: &mut [SaSint],
@@ -3182,8 +3150,7 @@ pub fn partial_sorting_scan_left_to_right_8u(
 }
 
 /// Internal helper: partial sorting scan left to right 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_8u_omp(
+fn partial_sorting_scan_left_to_right_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     n: SaSint,
@@ -3276,8 +3243,7 @@ pub fn partial_sorting_scan_left_to_right_8u_omp(
 }
 
 /// Internal helper: partial sorting scan left to right 32s 6k.
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_6k(
+fn partial_sorting_scan_left_to_right_32s_6k(
     t: &[SaSint],
     sa: &mut [SaSint],
     buckets: &mut [SaSint],
@@ -3366,8 +3332,7 @@ pub fn partial_sorting_scan_left_to_right_32s_6k(
 }
 
 /// Internal helper: partial sorting scan left to right 32s 4k.
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_4k(
+fn partial_sorting_scan_left_to_right_32s_4k(
     t: &[SaSint],
     sa: &mut [SaSint],
     k: SaSint,
@@ -3454,8 +3419,7 @@ pub fn partial_sorting_scan_left_to_right_32s_4k(
 }
 
 /// Internal helper: partial sorting scan left to right 32s 1k.
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_1k(
+fn partial_sorting_scan_left_to_right_32s_1k(
     t: &[SaSint],
     sa: &mut [SaSint],
     induction_bucket: &mut [SaSint],
@@ -3512,8 +3476,7 @@ pub fn partial_sorting_scan_left_to_right_32s_1k(
 }
 
 /// Internal helper: partial sorting scan left to right 32s 6k (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_6k_omp(
+fn partial_sorting_scan_left_to_right_32s_6k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -3585,8 +3548,7 @@ pub fn partial_sorting_scan_left_to_right_32s_6k_omp(
 }
 
 /// Internal helper: partial sorting scan left to right 32s 4k (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_4k_omp(
+fn partial_sorting_scan_left_to_right_32s_4k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -3655,8 +3617,7 @@ pub fn partial_sorting_scan_left_to_right_32s_4k_omp(
 }
 
 /// Internal helper: partial sorting scan left to right 32s 1k (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_1k_omp(
+fn partial_sorting_scan_left_to_right_32s_1k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -3706,8 +3667,7 @@ pub fn partial_sorting_scan_left_to_right_32s_1k_omp(
 }
 
 /// Internal helper: partial sorting scan left to right 8u block prepare.
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_8u_block_prepare(
+fn partial_sorting_scan_left_to_right_8u_block_prepare(
     t: &[u8],
     sa: &[SaSint],
     k: SaSint,
@@ -3797,9 +3757,10 @@ pub fn partial_sorting_scan_left_to_right_8u_block_prepare(
 }
 
 /// Internal helper: partial sorting scan left to right 8u block place.
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_8u_block_place(
-    sa: &mut [SaSint],
+// SAFETY requirement: bucket allocation assigns exclusive destinations to
+// this worker, and every sampled index belongs to this worker.
+unsafe fn partial_sorting_scan_left_to_right_8u_block_place(
+    sa: &SyncMutPtr<'_, SaSint>,
     buckets: &mut [SaSint],
     k: SaSint,
     cache: &[ThreadCache],
@@ -3818,7 +3779,12 @@ pub fn partial_sorting_scan_left_to_right_8u_block_place(
         d += SaSint::from(p0 < 0);
         let v0 = cache[i].symbol as usize;
         let pos0 = induction_bucket[v0] as usize;
-        sa[pos0] = (p0 - 1) | (((distinct_names[v0] != d) as SaSint) << (SAINT_BIT - 1));
+        unsafe {
+            sa.write(
+                pos0,
+                (p0 - 1) | (((distinct_names[v0] != d) as SaSint) << (SAINT_BIT - 1)),
+            )
+        };
         induction_bucket[v0] += 1;
         distinct_names[v0] = d;
 
@@ -3826,7 +3792,12 @@ pub fn partial_sorting_scan_left_to_right_8u_block_place(
         d += SaSint::from(p1 < 0);
         let v1 = cache[i + 1].symbol as usize;
         let pos1 = induction_bucket[v1] as usize;
-        sa[pos1] = (p1 - 1) | (((distinct_names[v1] != d) as SaSint) << (SAINT_BIT - 1));
+        unsafe {
+            sa.write(
+                pos1,
+                (p1 - 1) | (((distinct_names[v1] != d) as SaSint) << (SAINT_BIT - 1)),
+            )
+        };
         induction_bucket[v1] += 1;
         distinct_names[v1] = d;
 
@@ -3839,7 +3810,12 @@ pub fn partial_sorting_scan_left_to_right_8u_block_place(
         d += SaSint::from(p < 0);
         let v = cache[i].symbol as usize;
         let pos = induction_bucket[v] as usize;
-        sa[pos] = (p - 1) | (((distinct_names[v] != d) as SaSint) << (SAINT_BIT - 1));
+        unsafe {
+            sa.write(
+                pos,
+                (p - 1) | (((distinct_names[v] != d) as SaSint) << (SAINT_BIT - 1)),
+            )
+        };
         induction_bucket[v] += 1;
         distinct_names[v] = d;
         i += 1;
@@ -3847,8 +3823,7 @@ pub fn partial_sorting_scan_left_to_right_8u_block_place(
 }
 
 /// Internal helper: partial sorting scan left to right 8u block (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_8u_block_omp(
+fn partial_sorting_scan_left_to_right_8u_block_omp(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -3946,15 +3921,16 @@ pub fn partial_sorting_scan_left_to_right_8u_block_omp(
                     // SAFETY: each thread writes only to sa positions selected by its own
                     // state.buckets induction values, which were partitioned in the serial
                     // merge step above so distinct threads produce distinct positions.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    partial_sorting_scan_left_to_right_8u_block_place(
-                        sa,
-                        &mut state.buckets,
-                        k,
-                        &state.cache,
-                        state.count,
-                        state.position as SaSint,
-                    );
+                    unsafe {
+                        partial_sorting_scan_left_to_right_8u_block_place(
+                            &sa_ptr,
+                            &mut state.buckets,
+                            k,
+                            &state.cache,
+                            state.count,
+                            state.position as SaSint,
+                        );
+                    }
                 });
         });
     }
@@ -3963,8 +3939,7 @@ pub fn partial_sorting_scan_left_to_right_8u_block_omp(
 }
 
 /// Internal helper: partial sorting shift markers 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_shift_markers_8u_omp(
+fn partial_sorting_shift_markers_8u_omp(
     sa: &mut [SaSint],
     n: SaSint,
     buckets: &[SaSint],
@@ -3984,59 +3959,66 @@ pub fn partial_sorting_shift_markers_8u_omp(
         let buckets_ref: &[SaSint] = buckets;
         let temp_bucket_ref: &[SaSint] = temp_bucket;
         for_each_thread(thread_count, |t| {
-                let mut c = c_max - (t as isize * c_step);
-                // SAFETY: different `c` values point to different bucket ranges; each
-                // thread iterates over c values stride `c_step*thread_count` apart, so
-                // sa writes are disjoint across threads.
-                let sa = unsafe { sa_ptr.as_slice() };
-                while c >= c_min {
-                    let c_usize = c as usize;
-                    let mut i = temp_bucket_ref[c_usize] as isize - 1;
-                    let mut j = buckets_ref[c_usize - buckets_index2(1, 0)] as isize + 3;
-                    let mut s = SAINT_MIN;
+            let mut c = c_max - (t as isize * c_step);
+            // SAFETY: different `c` values point to different bucket ranges; each
+            // thread iterates over c values stride `c_step*thread_count` apart, so
+            // sa writes are disjoint across threads.
 
-                    while i >= j {
-                        let p0 = sa[i as usize];
-                        let q0 = (p0 & SAINT_MIN) ^ s;
-                        s ^= q0;
-                        sa[i as usize] = p0 ^ q0;
-
-                        let p1 = sa[(i - 1) as usize];
-                        let q1 = (p1 & SAINT_MIN) ^ s;
-                        s ^= q1;
-                        sa[(i - 1) as usize] = p1 ^ q1;
-
-                        let p2 = sa[(i - 2) as usize];
-                        let q2 = (p2 & SAINT_MIN) ^ s;
-                        s ^= q2;
-                        sa[(i - 2) as usize] = p2 ^ q2;
-
-                        let p3 = sa[(i - 3) as usize];
-                        let q3 = (p3 & SAINT_MIN) ^ s;
-                        s ^= q3;
-                        sa[(i - 3) as usize] = p3 ^ q3;
-
-                        i -= 4;
-                    }
-
-                    j -= 3;
-                    while i >= j {
-                        let p = sa[i as usize];
-                        let q = (p & SAINT_MIN) ^ s;
-                        s ^= q;
-                        sa[i as usize] = p ^ q;
-                        i -= 1;
-                    }
-
-                    c -= c_step * thread_count as isize;
+            while c >= c_min {
+                let c_usize = c as usize;
+                let end = (temp_bucket_ref[c_usize] as isize) as usize;
+                let start = (buckets_ref[c_usize - buckets_index2(1, 0)] as isize) as usize;
+                if end <= start {
+                    c -= thread_count as isize * c_step;
+                    continue;
                 }
-            });
+                // SAFETY: bucket intervals for distinct symbols are disjoint.
+                let sa = unsafe { sa_ptr.slice_mut(start..end) };
+                let mut i = (end - start) as isize - 1;
+                let mut j = 3;
+                let mut s = SAINT_MIN;
+
+                while i >= j {
+                    let p0 = sa[i as usize];
+                    let q0 = (p0 & SAINT_MIN) ^ s;
+                    s ^= q0;
+                    sa[i as usize] = p0 ^ q0;
+
+                    let p1 = sa[(i - 1) as usize];
+                    let q1 = (p1 & SAINT_MIN) ^ s;
+                    s ^= q1;
+                    sa[(i - 1) as usize] = p1 ^ q1;
+
+                    let p2 = sa[(i - 2) as usize];
+                    let q2 = (p2 & SAINT_MIN) ^ s;
+                    s ^= q2;
+                    sa[(i - 2) as usize] = p2 ^ q2;
+
+                    let p3 = sa[(i - 3) as usize];
+                    let q3 = (p3 & SAINT_MIN) ^ s;
+                    s ^= q3;
+                    sa[(i - 3) as usize] = p3 ^ q3;
+
+                    i -= 4;
+                }
+
+                j -= 3;
+                while i >= j {
+                    let p = sa[i as usize];
+                    let q = (p & SAINT_MIN) ^ s;
+                    s ^= q;
+                    sa[i as usize] = p ^ q;
+                    i -= 1;
+                }
+
+                c -= c_step * thread_count as isize;
+            }
+        });
     }
 }
 
 /// Internal helper: partial sorting shift markers 32s 6k (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_shift_markers_32s_6k_omp(
+fn partial_sorting_shift_markers_32s_6k_omp(
     sa: &mut [SaSint],
     k: SaSint,
     buckets: &[SaSint],
@@ -4054,57 +4036,64 @@ pub fn partial_sorting_shift_markers_32s_6k_omp(
         let buckets_ref: &[SaSint] = buckets;
         let temp_bucket_ref: &[SaSint] = temp_bucket;
         for_each_thread(thread_count, |t| {
-                let mut c = k_usize as isize - 1 - t as isize;
-                // SAFETY: different `c` values map to different bucket-defined sa ranges.
-                let sa = unsafe { sa_ptr.as_slice() };
-                while c >= 1 {
-                    let c_usize = c as usize;
-                    let mut i = buckets_ref[buckets_index4(c_usize, 0)] as isize - 1;
-                    let mut j = temp_bucket_ref[buckets_index2(c_usize - 1, 0)] as isize + 3;
-                    let mut s = SAINT_MIN;
+            let mut c = k_usize as isize - 1 - t as isize;
+            // SAFETY: different `c` values map to different bucket-defined sa ranges.
 
-                    while i >= j {
-                        let p0 = sa[i as usize];
-                        let q0 = (p0 & SAINT_MIN) ^ s;
-                        s ^= q0;
-                        sa[i as usize] = p0 ^ q0;
-
-                        let p1 = sa[(i - 1) as usize];
-                        let q1 = (p1 & SAINT_MIN) ^ s;
-                        s ^= q1;
-                        sa[(i - 1) as usize] = p1 ^ q1;
-
-                        let p2 = sa[(i - 2) as usize];
-                        let q2 = (p2 & SAINT_MIN) ^ s;
-                        s ^= q2;
-                        sa[(i - 2) as usize] = p2 ^ q2;
-
-                        let p3 = sa[(i - 3) as usize];
-                        let q3 = (p3 & SAINT_MIN) ^ s;
-                        s ^= q3;
-                        sa[(i - 3) as usize] = p3 ^ q3;
-
-                        i -= 4;
-                    }
-
-                    j -= 3;
-                    while i >= j {
-                        let p = sa[i as usize];
-                        let q = (p & SAINT_MIN) ^ s;
-                        s ^= q;
-                        sa[i as usize] = p ^ q;
-                        i -= 1;
-                    }
-
-                    c -= thread_count as isize;
+            while c >= 1 {
+                let c_usize = c as usize;
+                let end = (buckets_ref[buckets_index4(c_usize, 0)] as isize) as usize;
+                let start = (temp_bucket_ref[buckets_index2(c_usize - 1, 0)] as isize) as usize;
+                if end <= start {
+                    c -= thread_count as isize * 1;
+                    continue;
                 }
-            });
+                // SAFETY: bucket intervals for distinct symbols are disjoint.
+                let sa = unsafe { sa_ptr.slice_mut(start..end) };
+                let mut i = (end - start) as isize - 1;
+                let mut j = 3;
+                let mut s = SAINT_MIN;
+
+                while i >= j {
+                    let p0 = sa[i as usize];
+                    let q0 = (p0 & SAINT_MIN) ^ s;
+                    s ^= q0;
+                    sa[i as usize] = p0 ^ q0;
+
+                    let p1 = sa[(i - 1) as usize];
+                    let q1 = (p1 & SAINT_MIN) ^ s;
+                    s ^= q1;
+                    sa[(i - 1) as usize] = p1 ^ q1;
+
+                    let p2 = sa[(i - 2) as usize];
+                    let q2 = (p2 & SAINT_MIN) ^ s;
+                    s ^= q2;
+                    sa[(i - 2) as usize] = p2 ^ q2;
+
+                    let p3 = sa[(i - 3) as usize];
+                    let q3 = (p3 & SAINT_MIN) ^ s;
+                    s ^= q3;
+                    sa[(i - 3) as usize] = p3 ^ q3;
+
+                    i -= 4;
+                }
+
+                j -= 3;
+                while i >= j {
+                    let p = sa[i as usize];
+                    let q = (p & SAINT_MIN) ^ s;
+                    s ^= q;
+                    sa[i as usize] = p ^ q;
+                    i -= 1;
+                }
+
+                c -= thread_count as isize;
+            }
+        });
     }
 }
 
 /// Internal helper: partial sorting shift markers 32s 4k.
-#[doc(hidden)]
-pub fn partial_sorting_shift_markers_32s_4k(sa: &mut [SaSint], n: SaSint) {
+fn partial_sorting_shift_markers_32s_4k(sa: &mut [SaSint], n: SaSint) {
     let mut i = n as isize - 1;
     let mut s = SUFFIX_GROUP_MARKER;
     while i >= 3 {
@@ -4145,8 +4134,7 @@ pub fn partial_sorting_shift_markers_32s_4k(sa: &mut [SaSint], n: SaSint) {
 }
 
 /// Internal helper: partial sorting shift buckets 32s 6k.
-#[doc(hidden)]
-pub fn partial_sorting_shift_buckets_32s_6k(k: SaSint, buckets: &mut [SaSint]) {
+fn partial_sorting_shift_buckets_32s_6k(k: SaSint, buckets: &mut [SaSint]) {
     let k_usize = usize::try_from(k).expect("k must be non-negative");
     let temp_offset = 4 * k_usize;
     for i in 0..k_usize {
@@ -4158,8 +4146,7 @@ pub fn partial_sorting_shift_buckets_32s_6k(k: SaSint, buckets: &mut [SaSint]) {
 }
 
 /// Internal helper: partial sorting scan right to left 8u.
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_8u(
+fn partial_sorting_scan_right_to_left_8u(
     t: &[u8],
     sa: &mut [SaSint],
     buckets: &mut [SaSint],
@@ -4265,8 +4252,7 @@ pub fn partial_sorting_scan_right_to_left_8u(
 }
 
 /// Internal helper: partial gsa scan right to left 8u.
-#[doc(hidden)]
-pub fn partial_gsa_scan_right_to_left_8u(
+fn partial_gsa_scan_right_to_left_8u(
     t: &[u8],
     sa: &mut [SaSint],
     buckets: &mut [SaSint],
@@ -4354,8 +4340,7 @@ pub fn partial_gsa_scan_right_to_left_8u(
 }
 
 /// Internal helper: partial sorting scan right to left 8u block prepare.
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_8u_block_prepare(
+fn partial_sorting_scan_right_to_left_8u_block_prepare(
     t: &[u8],
     sa: &[SaSint],
     k: SaSint,
@@ -4462,9 +4447,10 @@ pub fn partial_sorting_scan_right_to_left_8u_block_prepare(
 }
 
 /// Internal helper: partial sorting scan right to left 8u block place.
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_8u_block_place(
-    sa: &mut [SaSint],
+// SAFETY requirement: bucket allocation assigns exclusive destinations to
+// this worker, and every sampled index belongs to this worker.
+unsafe fn partial_sorting_scan_right_to_left_8u_block_place(
+    sa: &SyncMutPtr<'_, SaSint>,
     buckets: &mut [SaSint],
     k: SaSint,
     cache: &[ThreadCache],
@@ -4481,15 +4467,21 @@ pub fn partial_sorting_scan_right_to_left_8u_block_place(
         let v = usize::try_from(entry.symbol).expect("cache symbol must be non-negative");
         induction_bucket[v] -= 1;
         let slot = usize::try_from(induction_bucket[v]).expect("bucket slot must be non-negative");
-        sa[slot] = (p - 1) | (((distinct_names[v] != d) as SaSint) << (SAINT_BIT - 1));
+        unsafe {
+            sa.write(
+                slot,
+                (p - 1) | (((distinct_names[v] != d) as SaSint) << (SAINT_BIT - 1)),
+            )
+        };
         distinct_names[v] = d;
     }
 }
 
 /// Internal helper: partial gsa scan right to left 8u block place.
-#[doc(hidden)]
-pub fn partial_gsa_scan_right_to_left_8u_block_place(
-    sa: &mut [SaSint],
+// SAFETY requirement: bucket allocation assigns exclusive destinations to
+// this worker, and every sampled index belongs to this worker.
+unsafe fn partial_gsa_scan_right_to_left_8u_block_place(
+    sa: &SyncMutPtr<'_, SaSint>,
     buckets: &mut [SaSint],
     k: SaSint,
     cache: &[ThreadCache],
@@ -4508,15 +4500,19 @@ pub fn partial_gsa_scan_right_to_left_8u_block_place(
             induction_bucket[v] -= 1;
             let slot =
                 usize::try_from(induction_bucket[v]).expect("bucket slot must be non-negative");
-            sa[slot] = (p - 1) | (((distinct_names[v] != d) as SaSint) << (SAINT_BIT - 1));
+            unsafe {
+                sa.write(
+                    slot,
+                    (p - 1) | (((distinct_names[v] != d) as SaSint) << (SAINT_BIT - 1)),
+                )
+            };
             distinct_names[v] = d;
         }
     }
 }
 
 /// Internal helper: partial sorting scan right to left 8u block (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_8u_block_omp(
+fn partial_sorting_scan_right_to_left_8u_block_omp(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -4611,15 +4607,16 @@ pub fn partial_sorting_scan_right_to_left_8u_block_omp(
                 .for_each(|state| {
                     // SAFETY: per-thread state.buckets induction values place each thread's
                     // writes at distinct positions in sa.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    partial_sorting_scan_right_to_left_8u_block_place(
-                        sa,
-                        &mut state.buckets,
-                        k,
-                        &state.cache,
-                        state.count,
-                        state.position as SaSint,
-                    );
+                    unsafe {
+                        partial_sorting_scan_right_to_left_8u_block_place(
+                            &sa_ptr,
+                            &mut state.buckets,
+                            k,
+                            &state.cache,
+                            state.count,
+                            state.position as SaSint,
+                        );
+                    }
                 });
         });
     }
@@ -4628,8 +4625,7 @@ pub fn partial_sorting_scan_right_to_left_8u_block_omp(
 }
 
 /// Internal helper: partial gsa scan right to left 8u block (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_gsa_scan_right_to_left_8u_block_omp(
+fn partial_gsa_scan_right_to_left_8u_block_omp(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -4724,15 +4720,16 @@ pub fn partial_gsa_scan_right_to_left_8u_block_omp(
                 .for_each(|state| {
                     // SAFETY: per-thread bucket-induction values point each thread's writes
                     // to distinct sa positions.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    partial_gsa_scan_right_to_left_8u_block_place(
-                        sa,
-                        &mut state.buckets,
-                        k,
-                        &state.cache,
-                        state.count,
-                        state.position as SaSint,
-                    );
+                    unsafe {
+                        partial_gsa_scan_right_to_left_8u_block_place(
+                            &sa_ptr,
+                            &mut state.buckets,
+                            k,
+                            &state.cache,
+                            state.count,
+                            state.position as SaSint,
+                        );
+                    }
                 });
         });
     }
@@ -4741,8 +4738,7 @@ pub fn partial_gsa_scan_right_to_left_8u_block_omp(
 }
 
 /// Internal helper: partial sorting scan right to left 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_8u_omp(
+fn partial_sorting_scan_right_to_left_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     n: SaSint,
@@ -4837,8 +4833,7 @@ pub fn partial_sorting_scan_right_to_left_8u_omp(
 }
 
 /// Internal helper: partial gsa scan right to left 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_gsa_scan_right_to_left_8u_omp(
+fn partial_gsa_scan_right_to_left_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     n: SaSint,
@@ -4928,8 +4923,7 @@ pub fn partial_gsa_scan_right_to_left_8u_omp(
 }
 
 /// Internal helper: partial sorting scan right to left 32s 6k.
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_6k(
+fn partial_sorting_scan_right_to_left_32s_6k(
     t: &[SaSint],
     sa: &mut [SaSint],
     buckets: &mut [SaSint],
@@ -5021,8 +5015,7 @@ pub fn partial_sorting_scan_right_to_left_32s_6k(
 }
 
 /// Internal helper: partial sorting scan right to left 32s 4k.
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_4k(
+fn partial_sorting_scan_right_to_left_32s_4k(
     t: &[SaSint],
     sa: &mut [SaSint],
     k: SaSint,
@@ -5114,8 +5107,7 @@ pub fn partial_sorting_scan_right_to_left_32s_4k(
 }
 
 /// Internal helper: partial sorting scan right to left 32s 1k.
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_1k(
+fn partial_sorting_scan_right_to_left_32s_1k(
     t: &[SaSint],
     sa: &mut [SaSint],
     induction_bucket: &mut [SaSint],
@@ -5183,8 +5175,7 @@ pub fn partial_sorting_scan_right_to_left_32s_1k(
 }
 
 /// Internal helper: partial sorting scan right to left 32s 6k block gather.
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_6k_block_gather(
+fn partial_sorting_scan_right_to_left_32s_6k_block_gather(
     t: &[SaSint],
     sa: &[SaSint],
     cache: &mut [ThreadCache],
@@ -5212,8 +5203,7 @@ pub fn partial_sorting_scan_right_to_left_32s_6k_block_gather(
 }
 
 /// Internal helper: partial sorting scan right to left 32s 4k block gather.
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_4k_block_gather(
+fn partial_sorting_scan_right_to_left_32s_4k_block_gather(
     t: &[SaSint],
     sa: &mut [SaSint],
     cache: &mut [ThreadCache],
@@ -5245,8 +5235,7 @@ pub fn partial_sorting_scan_right_to_left_32s_4k_block_gather(
 }
 
 /// Internal helper: partial sorting scan right to left 32s 1k block gather.
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_1k_block_gather(
+fn partial_sorting_scan_right_to_left_32s_1k_block_gather(
     t: &[SaSint],
     sa: &mut [SaSint],
     cache: &mut [ThreadCache],
@@ -5274,8 +5263,7 @@ pub fn partial_sorting_scan_right_to_left_32s_1k_block_gather(
 }
 
 /// Internal helper: partial sorting scan right to left 32s 6k block sort.
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_6k_block_sort(
+fn partial_sorting_scan_right_to_left_32s_6k_block_sort(
     t: &[SaSint],
     buckets: &mut [SaSint],
     mut d: SaSint,
@@ -5319,8 +5307,7 @@ pub fn partial_sorting_scan_right_to_left_32s_6k_block_sort(
 }
 
 /// Internal helper: partial sorting scan right to left 32s 4k block sort.
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_4k_block_sort(
+fn partial_sorting_scan_right_to_left_32s_4k_block_sort(
     t: &[SaSint],
     k: SaSint,
     buckets: &mut [SaSint],
@@ -5382,8 +5369,7 @@ pub fn partial_sorting_scan_right_to_left_32s_4k_block_sort(
 }
 
 /// Internal helper: partial sorting scan right to left 32s 1k block sort.
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_1k_block_sort(
+fn partial_sorting_scan_right_to_left_32s_1k_block_sort(
     t: &[SaSint],
     induction_bucket: &mut [SaSint],
     cache: &mut [ThreadCache],
@@ -5422,8 +5408,7 @@ pub fn partial_sorting_scan_right_to_left_32s_1k_block_sort(
 }
 
 /// Internal helper: partial sorting scan right to left 32s 6k block (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_6k_block_omp(
+fn partial_sorting_scan_right_to_left_32s_6k_block_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     buckets: &mut [SaSint],
@@ -5459,27 +5444,27 @@ pub fn partial_sorting_scan_right_to_left_32s_6k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let omp_block_start = usize::try_from(block_start)
-                        .expect("block_start must be non-negative")
-                        + omp_thread_num * omp_block_stride;
-                    if omp_block_size > 0 {
-                        // SAFETY: each thread writes to a disjoint cache slice.
-                        let cache = unsafe { cache_ptr.as_slice() };
-                        partial_sorting_scan_right_to_left_32s_6k_block_gather(
-                            t_ro,
-                            sa_ro,
-                            &mut cache[omp_thread_num * omp_block_stride
-                                ..omp_thread_num * omp_block_stride + omp_block_size],
-                            omp_block_start as FastSint,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let omp_block_start = usize::try_from(block_start)
+                .expect("block_start must be non-negative")
+                + omp_thread_num * omp_block_stride;
+            if omp_block_size > 0 {
+                // SAFETY: each thread writes to a disjoint cache slice.
+                let start = omp_thread_num * omp_block_stride;
+                let cache = unsafe { cache_ptr.slice_mut(start..start + omp_block_size) };
+                partial_sorting_scan_right_to_left_32s_6k_block_gather(
+                    t_ro,
+                    sa_ro,
+                    cache,
+                    omp_block_start as FastSint,
+                    omp_block_size as FastSint,
+                );
+            }
+        });
     }
 
     d = partial_sorting_scan_right_to_left_32s_6k_block_sort(
@@ -5495,33 +5480,33 @@ pub fn partial_sorting_scan_right_to_left_32s_6k_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ro: &[ThreadCache] = cache;
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let cache_start = omp_thread_num * omp_block_stride;
-                    if omp_block_size > 0 {
-                        // SAFETY: place_cached_suffixes writes to sa[cache_entry.symbol] for
-                        // each entry in cache[cache_start..cache_start+size]; symbols were
-                        // computed during block_sort so threads produce disjoint sa indices.
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        place_cached_suffixes(
-                            sa,
-                            &cache_ro[cache_start..],
-                            0,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let cache_start = omp_thread_num * omp_block_stride;
+            if omp_block_size > 0 {
+                // SAFETY: place_cached_suffixes writes to sa[cache_entry.symbol] for
+                // each entry in cache[cache_start..cache_start+size]; symbols were
+                // computed during block_sort so threads produce disjoint sa indices.
+                unsafe {
+                    place_cached_suffixes(
+                        sa_ptr.as_ptr(),
+                        &cache_ro[cache_start..],
+                        0,
+                        omp_block_size as FastSint,
+                    );
+                }
+            }
+        });
     }
 
     d
 }
 
 /// Internal helper: partial sorting scan right to left 32s 4k block (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_4k_block_omp(
+fn partial_sorting_scan_right_to_left_32s_4k_block_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     k: SaSint,
@@ -5559,29 +5544,31 @@ pub fn partial_sorting_scan_right_to_left_32s_4k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let omp_block_start = usize::try_from(block_start)
-                        .expect("block_start must be non-negative")
-                        + omp_thread_num * omp_block_stride;
-                    if omp_block_size > 0 {
-                        // SAFETY: per-thread disjoint cache slice and disjoint
-                        // sa[omp_block_start..omp_block_start+omp_block_size] writes.
-                        let cache = unsafe { cache_ptr.as_slice() };
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        partial_sorting_scan_right_to_left_32s_4k_block_gather(
-                            t_ro,
-                            sa,
-                            &mut cache[omp_thread_num * omp_block_stride
-                                ..omp_thread_num * omp_block_stride + omp_block_size],
-                            omp_block_start as FastSint,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let omp_block_start = usize::try_from(block_start)
+                .expect("block_start must be non-negative")
+                + omp_thread_num * omp_block_stride;
+            if omp_block_size > 0 {
+                // SAFETY: per-thread disjoint cache slice and disjoint
+                // sa[omp_block_start..omp_block_start+omp_block_size] writes.
+                let sa_start = omp_block_start;
+                let cache_start = omp_thread_num * omp_block_stride;
+                let sa = unsafe { sa_ptr.slice_mut(sa_start..sa_start + omp_block_size) };
+                let cache =
+                    unsafe { cache_ptr.slice_mut(cache_start..cache_start + omp_block_size) };
+                partial_sorting_scan_right_to_left_32s_4k_block_gather(
+                    t_ro,
+                    sa,
+                    cache,
+                    0,
+                    omp_block_size as FastSint,
+                );
+            }
+        });
     }
 
     d = partial_sorting_scan_right_to_left_32s_4k_block_sort(
@@ -5598,34 +5585,30 @@ pub fn partial_sorting_scan_right_to_left_32s_4k_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    if omp_block_size > 0 {
-                        // SAFETY: each thread compacts and places only within its own cache
-                        // sub-range; sa writes go to symbol-indexed positions which are disjoint
-                        // across threads by construction in block_sort.
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        let cache = unsafe { cache_ptr.as_slice() };
-                        compact_and_place_cached_suffixes(
-                            sa,
-                            &mut cache[omp_block_start..],
-                            0,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            if omp_block_size > 0 {
+                // SAFETY: each thread compacts and places only within its own cache
+                // sub-range; sa writes go to symbol-indexed positions which are disjoint
+                // across threads by construction in block_sort.
+                let end = omp_block_start + omp_block_size;
+                unsafe {
+                    let cache = cache_ptr.slice_mut(omp_block_start..end);
+                    compact_and_place_cached_suffixes(sa_ptr.as_ptr(), cache);
+                }
+            }
+        });
     }
 
     d
 }
 
 /// Internal helper: partial sorting scan right to left 32s 1k block (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_1k_block_omp(
+fn partial_sorting_scan_right_to_left_32s_1k_block_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     buckets: &mut [SaSint],
@@ -5655,26 +5638,28 @@ pub fn partial_sorting_scan_right_to_left_32s_1k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
-                    if omp_block_size > 0 {
-                        // SAFETY: per-thread disjoint cache slice and disjoint sa block.
-                        let cache = unsafe { cache_ptr.as_slice() };
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        partial_sorting_scan_right_to_left_32s_1k_block_gather(
-                            t_ro,
-                            sa,
-                            &mut cache[omp_thread_num * omp_block_stride
-                                ..omp_thread_num * omp_block_stride + omp_block_size],
-                            omp_block_start as FastSint,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
+            if omp_block_size > 0 {
+                // SAFETY: per-thread disjoint cache slice and disjoint sa block.
+                let sa_start = omp_block_start;
+                let cache_start = omp_thread_num * omp_block_stride;
+                let sa = unsafe { sa_ptr.slice_mut(sa_start..sa_start + omp_block_size) };
+                let cache =
+                    unsafe { cache_ptr.slice_mut(cache_start..cache_start + omp_block_size) };
+                partial_sorting_scan_right_to_left_32s_1k_block_gather(
+                    t_ro,
+                    sa,
+                    cache,
+                    0,
+                    omp_block_size as FastSint,
+                );
+            }
+        });
     }
 
     let cache = &mut cache[..block_size_usize];
@@ -5689,31 +5674,27 @@ pub fn partial_sorting_scan_right_to_left_32s_1k_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    if omp_block_size > 0 {
-                        // SAFETY: per-thread disjoint cache range; sa writes go to distinct
-                        // symbol-indexed positions established by block_sort.
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        let cache = unsafe { cache_ptr.as_slice() };
-                        compact_and_place_cached_suffixes(
-                            sa,
-                            &mut cache[omp_block_start..],
-                            0,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            if omp_block_size > 0 {
+                // SAFETY: per-thread disjoint cache range; sa writes go to distinct
+                // symbol-indexed positions established by block_sort.
+                let end = omp_block_start + omp_block_size;
+                unsafe {
+                    let cache = cache_ptr.slice_mut(omp_block_start..end);
+                    compact_and_place_cached_suffixes(sa_ptr.as_ptr(), cache);
+                }
+            }
+        });
     }
 }
 
 /// Internal helper: partial sorting scan left to right 32s 6k block gather.
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_6k_block_gather(
+fn partial_sorting_scan_left_to_right_32s_6k_block_gather(
     t: &[SaSint],
     sa: &mut [SaSint],
     cache: &mut [ThreadCache],
@@ -5741,8 +5722,7 @@ pub fn partial_sorting_scan_left_to_right_32s_6k_block_gather(
 }
 
 /// Internal helper: partial sorting scan left to right 32s 4k block gather.
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_4k_block_gather(
+fn partial_sorting_scan_left_to_right_32s_4k_block_gather(
     t: &[SaSint],
     sa: &mut [SaSint],
     cache: &mut [ThreadCache],
@@ -5775,8 +5755,7 @@ pub fn partial_sorting_scan_left_to_right_32s_4k_block_gather(
 }
 
 /// Internal helper: partial sorting scan left to right 32s 1k block gather.
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_1k_block_gather(
+fn partial_sorting_scan_left_to_right_32s_1k_block_gather(
     t: &[SaSint],
     sa: &mut [SaSint],
     cache: &mut [ThreadCache],
@@ -5805,8 +5784,7 @@ pub fn partial_sorting_scan_left_to_right_32s_1k_block_gather(
 }
 
 /// Internal helper: partial sorting scan left to right 32s 6k block sort.
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_6k_block_sort(
+fn partial_sorting_scan_left_to_right_32s_6k_block_sort(
     t: &[SaSint],
     buckets: &mut [SaSint],
     mut d: SaSint,
@@ -5907,8 +5885,7 @@ pub fn partial_sorting_scan_left_to_right_32s_6k_block_sort(
 }
 
 /// Internal helper: partial sorting scan left to right 32s 4k block sort.
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_4k_block_sort(
+fn partial_sorting_scan_left_to_right_32s_4k_block_sort(
     t: &[SaSint],
     k: SaSint,
     buckets: &mut [SaSint],
@@ -5970,8 +5947,7 @@ pub fn partial_sorting_scan_left_to_right_32s_4k_block_sort(
 }
 
 /// Internal helper: partial sorting scan left to right 32s 1k block sort.
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_1k_block_sort(
+fn partial_sorting_scan_left_to_right_32s_1k_block_sort(
     t: &[SaSint],
     induction_bucket: &mut [SaSint],
     cache: &mut [ThreadCache],
@@ -6010,8 +5986,7 @@ pub fn partial_sorting_scan_left_to_right_32s_1k_block_sort(
 }
 
 /// Internal helper: partial sorting scan left to right 32s 6k block (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_6k_block_omp(
+fn partial_sorting_scan_left_to_right_32s_6k_block_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     buckets: &mut [SaSint],
@@ -6048,26 +6023,29 @@ pub fn partial_sorting_scan_left_to_right_32s_6k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
-                    if omp_block_size > 0 {
-                        // SAFETY: disjoint cache slice and disjoint sa block per thread.
-                        let cache = unsafe { cache_ptr.as_slice() };
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        partial_sorting_scan_left_to_right_32s_6k_block_gather(
-                            t_ro,
-                            sa,
-                            &mut cache[omp_thread_num * omp_block_stride
-                                ..omp_thread_num * omp_block_stride + omp_block_size],
-                            omp_block_start as FastSint,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
+            if omp_block_size > 0 {
+                // SAFETY: disjoint cache slice and disjoint sa block per thread.
+                let cache_start = omp_thread_num * omp_block_stride;
+                // SAFETY: each gather worker has separate SA and cache ranges.
+                let sa =
+                    unsafe { sa_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size) };
+                let cache =
+                    unsafe { cache_ptr.slice_mut(cache_start..cache_start + omp_block_size) };
+                partial_sorting_scan_left_to_right_32s_6k_block_gather(
+                    t_ro,
+                    sa,
+                    cache,
+                    0,
+                    omp_block_size as FastSint,
+                );
+            }
+        });
     }
 
     let d = partial_sorting_scan_left_to_right_32s_6k_block_sort(
@@ -6083,29 +6061,29 @@ pub fn partial_sorting_scan_left_to_right_32s_6k_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ro: &[ThreadCache] = cache;
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    if omp_block_size > 0 {
-                        // SAFETY: per-thread sa writes go to distinct symbol-indexed positions.
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        place_cached_suffixes(
-                            sa,
-                            &cache_ro[omp_thread_num * omp_block_stride..],
-                            0,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            if omp_block_size > 0 {
+                // SAFETY: per-thread sa writes go to distinct symbol-indexed positions.
+                unsafe {
+                    place_cached_suffixes(
+                        sa_ptr.as_ptr(),
+                        &cache_ro[omp_thread_num * omp_block_stride..],
+                        0,
+                        omp_block_size as FastSint,
+                    );
+                }
+            }
+        });
     }
     d
 }
 
 /// Internal helper: partial sorting scan left to right 32s 4k block (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_4k_block_omp(
+fn partial_sorting_scan_left_to_right_32s_4k_block_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     k: SaSint,
@@ -6144,26 +6122,28 @@ pub fn partial_sorting_scan_left_to_right_32s_4k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
-                    if omp_block_size > 0 {
-                        // SAFETY: disjoint cache slice and disjoint sa block per thread.
-                        let cache = unsafe { cache_ptr.as_slice() };
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        partial_sorting_scan_left_to_right_32s_4k_block_gather(
-                            t_ro,
-                            sa,
-                            &mut cache[omp_thread_num * omp_block_stride
-                                ..omp_thread_num * omp_block_stride + omp_block_size],
-                            omp_block_start as FastSint,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
+            if omp_block_size > 0 {
+                // SAFETY: disjoint cache slice and disjoint sa block per thread.
+                let sa_start = omp_block_start;
+                let cache_start = omp_thread_num * omp_block_stride;
+                let sa = unsafe { sa_ptr.slice_mut(sa_start..sa_start + omp_block_size) };
+                let cache =
+                    unsafe { cache_ptr.slice_mut(cache_start..cache_start + omp_block_size) };
+                partial_sorting_scan_left_to_right_32s_4k_block_gather(
+                    t_ro,
+                    sa,
+                    cache,
+                    0,
+                    omp_block_size as FastSint,
+                );
+            }
+        });
     }
 
     let cache = &mut cache[..block_size_usize];
@@ -6181,32 +6161,28 @@ pub fn partial_sorting_scan_left_to_right_32s_4k_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    if omp_block_size > 0 {
-                        // SAFETY: disjoint cache range and sa writes to symbol-indexed positions.
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        let cache = unsafe { cache_ptr.as_slice() };
-                        compact_and_place_cached_suffixes(
-                            sa,
-                            &mut cache[omp_block_start..],
-                            0,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            if omp_block_size > 0 {
+                // SAFETY: disjoint cache range and sa writes to symbol-indexed positions.
+                let end = omp_block_start + omp_block_size;
+                unsafe {
+                    let cache = cache_ptr.slice_mut(omp_block_start..end);
+                    compact_and_place_cached_suffixes(sa_ptr.as_ptr(), cache);
+                }
+            }
+        });
     }
 
     d
 }
 
 /// Internal helper: partial sorting scan left to right 32s 1k block (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_left_to_right_32s_1k_block_omp(
+fn partial_sorting_scan_left_to_right_32s_1k_block_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     buckets: &mut [SaSint],
@@ -6236,26 +6212,28 @@ pub fn partial_sorting_scan_left_to_right_32s_1k_block_omp(
         let t_ro: &[SaSint] = t;
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_thread_num * omp_block_stride
-                    };
-                    let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
-                    if omp_block_size > 0 {
-                        // SAFETY: disjoint cache slice and disjoint sa block per thread.
-                        let cache = unsafe { cache_ptr.as_slice() };
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        partial_sorting_scan_left_to_right_32s_1k_block_gather(
-                            t_ro,
-                            sa,
-                            &mut cache[omp_thread_num * omp_block_stride
-                                ..omp_thread_num * omp_block_stride + omp_block_size],
-                            omp_block_start as FastSint,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_thread_num * omp_block_stride
+            };
+            let omp_block_start = block_start_usize + omp_thread_num * omp_block_stride;
+            if omp_block_size > 0 {
+                // SAFETY: disjoint cache slice and disjoint sa block per thread.
+                let sa_start = omp_block_start;
+                let cache_start = omp_thread_num * omp_block_stride;
+                let sa = unsafe { sa_ptr.slice_mut(sa_start..sa_start + omp_block_size) };
+                let cache =
+                    unsafe { cache_ptr.slice_mut(cache_start..cache_start + omp_block_size) };
+                partial_sorting_scan_left_to_right_32s_1k_block_gather(
+                    t_ro,
+                    sa,
+                    cache,
+                    0,
+                    omp_block_size as FastSint,
+                );
+            }
+        });
     }
 
     let cache = &mut cache[..block_size_usize];
@@ -6270,30 +6248,26 @@ pub fn partial_sorting_scan_left_to_right_32s_1k_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    if omp_block_size > 0 {
-                        // SAFETY: disjoint cache range and sa writes to symbol-indexed positions.
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        let cache = unsafe { cache_ptr.as_slice() };
-                        compact_and_place_cached_suffixes(
-                            sa,
-                            &mut cache[omp_block_start..],
-                            0,
-                            omp_block_size as FastSint,
-                        );
-                    }
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            if omp_block_size > 0 {
+                // SAFETY: disjoint cache range and sa writes to symbol-indexed positions.
+                let end = omp_block_start + omp_block_size;
+                unsafe {
+                    let cache = cache_ptr.slice_mut(omp_block_start..end);
+                    compact_and_place_cached_suffixes(sa_ptr.as_ptr(), cache);
+                }
+            }
+        });
     }
 }
 
 /// Internal helper: partial sorting scan right to left 32s 6k (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_6k_omp(
+fn partial_sorting_scan_right_to_left_32s_6k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -6361,8 +6335,7 @@ pub fn partial_sorting_scan_right_to_left_32s_6k_omp(
 }
 
 /// Internal helper: partial sorting scan right to left 32s 4k (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_4k_omp(
+fn partial_sorting_scan_right_to_left_32s_4k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -6413,8 +6386,7 @@ pub fn partial_sorting_scan_right_to_left_32s_4k_omp(
 }
 
 /// Internal helper: partial sorting scan right to left 32s 1k (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_scan_right_to_left_32s_1k_omp(
+fn partial_sorting_scan_right_to_left_32s_1k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -6462,8 +6434,7 @@ pub fn partial_sorting_scan_right_to_left_32s_1k_omp(
 }
 
 /// Internal helper: partial sorting gather lms suffixes 32s 4k.
-#[doc(hidden)]
-pub fn partial_sorting_gather_lms_suffixes_32s_4k(
+fn partial_sorting_gather_lms_suffixes_32s_4k(
     sa: &mut [SaSint],
     omp_block_start: FastSint,
     omp_block_size: FastSint,
@@ -6487,8 +6458,7 @@ pub fn partial_sorting_gather_lms_suffixes_32s_4k(
 }
 
 /// Internal helper: partial sorting gather lms suffixes 32s 1k.
-#[doc(hidden)]
-pub fn partial_sorting_gather_lms_suffixes_32s_1k(
+fn partial_sorting_gather_lms_suffixes_32s_1k(
     sa: &mut [SaSint],
     omp_block_start: FastSint,
     omp_block_size: FastSint,
@@ -6511,8 +6481,7 @@ pub fn partial_sorting_gather_lms_suffixes_32s_1k(
 }
 
 /// Internal helper: partial sorting gather lms suffixes 32s 4k (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_gather_lms_suffixes_32s_4k_omp(
+fn partial_sorting_gather_lms_suffixes_32s_4k_omp(
     sa: &mut [SaSint],
     n: SaSint,
     threads: SaSint,
@@ -6561,8 +6530,7 @@ pub fn partial_sorting_gather_lms_suffixes_32s_4k_omp(
 }
 
 /// Internal helper: partial sorting gather lms suffixes 32s 1k (OpenMP variant).
-#[doc(hidden)]
-pub fn partial_sorting_gather_lms_suffixes_32s_1k_omp(
+fn partial_sorting_gather_lms_suffixes_32s_1k_omp(
     sa: &mut [SaSint],
     n: SaSint,
     threads: SaSint,
@@ -6611,8 +6579,7 @@ pub fn partial_sorting_gather_lms_suffixes_32s_1k_omp(
 }
 
 /// Internal helper: induce partial order 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn induce_partial_order_8u_omp(
+fn induce_partial_order_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     n: SaSint,
@@ -6686,8 +6653,7 @@ pub fn induce_partial_order_8u_omp(
 }
 
 /// Internal helper: induce partial order 32s 6k (OpenMP variant).
-#[doc(hidden)]
-pub fn induce_partial_order_32s_6k_omp(
+fn induce_partial_order_32s_6k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -6724,8 +6690,7 @@ pub fn induce_partial_order_32s_6k_omp(
 }
 
 /// Internal helper: induce partial order 32s 4k (OpenMP variant).
-#[doc(hidden)]
-pub fn induce_partial_order_32s_4k_omp(
+fn induce_partial_order_32s_4k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -6762,8 +6727,7 @@ pub fn induce_partial_order_32s_4k_omp(
 }
 
 /// Internal helper: induce partial order 32s 2k (OpenMP variant).
-#[doc(hidden)]
-pub fn induce_partial_order_32s_2k_omp(
+fn induce_partial_order_32s_2k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -6780,8 +6744,7 @@ pub fn induce_partial_order_32s_2k_omp(
 }
 
 /// Internal helper: induce partial order 32s 1k (OpenMP variant).
-#[doc(hidden)]
-pub fn induce_partial_order_32s_1k_omp(
+fn induce_partial_order_32s_1k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -6802,9 +6765,10 @@ pub fn induce_partial_order_32s_1k_omp(
 }
 
 /// Internal helper: renumber lms suffixes 8u.
-#[doc(hidden)]
-pub fn renumber_lms_suffixes_8u(
-    sa: &mut [SaSint],
+// SAFETY requirement: the caller owns the worker's output slots, and
+// any inputs outside those slots have no concurrent writer.
+unsafe fn renumber_lms_suffixes_8u(
+    sa: &SyncMutPtr<'_, SaSint>,
     m: SaSint,
     mut name: SaSint,
     omp_block_start: FastSint,
@@ -6815,7 +6779,6 @@ pub fn renumber_lms_suffixes_8u(
     }
 
     let m_usize = usize::try_from(m).expect("m must be non-negative");
-    let (sa_head, sam) = sa.split_at_mut(m_usize);
     // The look-ahead below reads `sa_head[i0 + prefetch_distance + lookahead]`
     // with `lookahead` in `0..4`, so the unrolled loop must stop
     // `prefetch_distance + 3` short of the end of the block. Deriving that guard
@@ -6827,33 +6790,33 @@ pub fn renumber_lms_suffixes_8u(
     let mut i = omp_block_start;
     let mut j = omp_block_start + omp_block_size - prefetch_guard;
 
-    let sa_head_ptr = sa_head.as_ptr();
-    let sam_ptr = sam.as_ptr();
+    let sa_head_ptr = sa.as_ptr();
+    let sam_ptr = sa.as_ptr().wrapping_add(m_usize);
     while i < j {
         let i0 = i as usize;
         libsais_prefetchr(sa_head_ptr.wrapping_add(i0 + 2 * prefetch_distance));
         for lookahead in 0..4 {
-            let slot = (sa_head[i0 + prefetch_distance + lookahead] & SAINT_MAX) >> 1;
+            let slot = (unsafe { sa.read(i0 + prefetch_distance + lookahead) } & SAINT_MAX) >> 1;
             libsais_prefetchw(sam_ptr.wrapping_add(slot as usize));
         }
-        let p0 = sa_head[i0];
+        let p0 = unsafe { sa.read(i0) };
         let d0 = ((p0 & SAINT_MAX) >> 1) as usize;
-        sam[d0] = name | SAINT_MIN;
+        unsafe { sa.write(m_usize + d0, name | SAINT_MIN) };
         name += SaSint::from(p0 < 0);
 
-        let p1 = sa_head[i0 + 1];
+        let p1 = unsafe { sa.read(i0 + 1) };
         let d1 = ((p1 & SAINT_MAX) >> 1) as usize;
-        sam[d1] = name | SAINT_MIN;
+        unsafe { sa.write(m_usize + d1, name | SAINT_MIN) };
         name += SaSint::from(p1 < 0);
 
-        let p2 = sa_head[i0 + 2];
+        let p2 = unsafe { sa.read(i0 + 2) };
         let d2 = ((p2 & SAINT_MAX) >> 1) as usize;
-        sam[d2] = name | SAINT_MIN;
+        unsafe { sa.write(m_usize + d2, name | SAINT_MIN) };
         name += SaSint::from(p2 < 0);
 
-        let p3 = sa_head[i0 + 3];
+        let p3 = unsafe { sa.read(i0 + 3) };
         let d3 = ((p3 & SAINT_MAX) >> 1) as usize;
-        sam[d3] = name | SAINT_MIN;
+        unsafe { sa.write(m_usize + d3, name | SAINT_MIN) };
         name += SaSint::from(p3 < 0);
 
         i += 4;
@@ -6861,9 +6824,9 @@ pub fn renumber_lms_suffixes_8u(
 
     j += prefetch_guard;
     while i < j {
-        let p = sa_head[i as usize];
+        let p = unsafe { sa.read(i as usize) };
         let d = ((p & SAINT_MAX) >> 1) as usize;
-        sam[d] = name | SAINT_MIN;
+        unsafe { sa.write(m_usize + d, name | SAINT_MIN) };
         name += SaSint::from(p < 0);
         i += 1;
     }
@@ -6872,9 +6835,10 @@ pub fn renumber_lms_suffixes_8u(
 }
 
 /// Internal helper: gather marked lms suffixes.
-#[doc(hidden)]
-pub fn gather_marked_lms_suffixes(
-    sa: &mut [SaSint],
+// SAFETY requirement: the caller owns the worker's output slots, and
+// any inputs outside those slots have no concurrent writer.
+unsafe fn gather_marked_lms_suffixes(
+    sa: &SyncMutPtr<'_, SaSint>,
     m: SaSint,
     l: FastSint,
     omp_block_start: FastSint,
@@ -6893,20 +6857,20 @@ pub fn gather_marked_lms_suffixes(
     while i >= j {
         libsais_prefetchr(sa_ptr_ro.wrapping_offset(i - prefetch_distance));
         let i0 = i as usize;
-        let s0 = sa[i0];
-        sa[l as usize] = s0 & SAINT_MAX;
+        let s0 = unsafe { sa.read(i0) };
+        unsafe { sa.write(l as usize, s0 & SAINT_MAX) };
         l -= FastSint::from(s0 < 0);
 
-        let s1 = sa[i0 - 1];
-        sa[l as usize] = s1 & SAINT_MAX;
+        let s1 = unsafe { sa.read(i0 - 1) };
+        unsafe { sa.write(l as usize, s1 & SAINT_MAX) };
         l -= FastSint::from(s1 < 0);
 
-        let s2 = sa[i0 - 2];
-        sa[l as usize] = s2 & SAINT_MAX;
+        let s2 = unsafe { sa.read(i0 - 2) };
+        unsafe { sa.write(l as usize, s2 & SAINT_MAX) };
         l -= FastSint::from(s2 < 0);
 
-        let s3 = sa[i0 - 3];
-        sa[l as usize] = s3 & SAINT_MAX;
+        let s3 = unsafe { sa.read(i0 - 3) };
+        unsafe { sa.write(l as usize, s3 & SAINT_MAX) };
         l -= FastSint::from(s3 < 0);
 
         i -= 4;
@@ -6914,8 +6878,8 @@ pub fn gather_marked_lms_suffixes(
 
     j -= 3;
     while i >= j {
-        let s = sa[i as usize];
-        sa[l as usize] = s & SAINT_MAX;
+        let s = unsafe { sa.read(i as usize) };
+        unsafe { sa.write(l as usize, s & SAINT_MAX) };
         l -= FastSint::from(s < 0);
         i -= 1;
     }
@@ -6924,8 +6888,7 @@ pub fn gather_marked_lms_suffixes(
 }
 
 /// Internal helper: renumber lms suffixes 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn renumber_lms_suffixes_8u_omp(
+fn renumber_lms_suffixes_8u_omp(
     sa: &mut [SaSint],
     m: SaSint,
     threads: SaSint,
@@ -6942,7 +6905,7 @@ pub fn renumber_lms_suffixes_8u_omp(
     let omp_block_stride = (m as FastSint / omp_num_threads as FastSint) & !15;
 
     let name = if omp_num_threads == 1 {
-        renumber_lms_suffixes_8u(sa, m, 0, 0, m as FastSint)
+        unsafe { renumber_lms_suffixes_8u(&SyncMutPtr::new(sa), m, 0, 0, m as FastSint) }
     } else {
         {
             let sa_ro: &[SaSint] = sa;
@@ -6974,28 +6937,30 @@ pub fn renumber_lms_suffixes_8u_omp(
             let sa_ptr = SyncMutPtr::new(sa);
             let counts_ref: &[FastSint] = &counts;
             for_each_thread(omp_num_threads, |omp_thread_num| {
-                        let omp_block_start = omp_thread_num as FastSint * omp_block_stride;
-                        let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                            omp_block_stride
-                        } else {
-                            m as FastSint - omp_block_start
-                        };
+                let omp_block_start = omp_thread_num as FastSint * omp_block_stride;
+                let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                    omp_block_stride
+                } else {
+                    m as FastSint - omp_block_start
+                };
 
-                        let mut count: FastSint = 0;
-                        for t in 0..omp_thread_num {
-                            count += counts_ref[t];
-                        }
+                let mut count: FastSint = 0;
+                for t in 0..omp_thread_num {
+                    count += counts_ref[t];
+                }
 
-                        // SAFETY: each thread writes only to sa[omp_block_start..+omp_block_size].
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        let _ = renumber_lms_suffixes_8u(
-                            sa,
-                            m,
-                            count as SaSint,
-                            omp_block_start,
-                            omp_block_size,
-                        );
-                    });
+                // SAFETY: each thread writes only to sa[omp_block_start..+omp_block_size].
+                let sa = &sa_ptr;
+                let _ = unsafe {
+                    renumber_lms_suffixes_8u(
+                        sa,
+                        m,
+                        count as SaSint,
+                        omp_block_start,
+                        omp_block_size,
+                    )
+                };
+            });
         }
         name
     };
@@ -7004,8 +6969,7 @@ pub fn renumber_lms_suffixes_8u_omp(
 }
 
 /// Internal helper: gather marked lms suffixes (OpenMP variant).
-#[doc(hidden)]
-pub fn gather_marked_lms_suffixes_omp(
+fn gather_marked_lms_suffixes_omp(
     sa: &mut [SaSint],
     n: SaSint,
     m: SaSint,
@@ -7026,7 +6990,15 @@ pub fn gather_marked_lms_suffixes_omp(
     let omp_block_stride = ((n_fast >> 1) / omp_num_threads as FastSint) & !15;
 
     if omp_num_threads == 1 {
-        let _ = gather_marked_lms_suffixes(sa, m, n_fast + fs as FastSint, 0, n_fast >> 1);
+        let _ = unsafe {
+            gather_marked_lms_suffixes(
+                &SyncMutPtr::new(sa),
+                m,
+                n_fast + fs as FastSint,
+                0,
+                n_fast >> 1,
+            )
+        };
     } else {
         {
             let sa_ptr = SyncMutPtr::new(sa);
@@ -7043,25 +7015,29 @@ pub fn gather_marked_lms_suffixes_omp(
                         };
 
                         // SAFETY: per-thread disjoint sa block.
-                        let sa = unsafe { sa_ptr.as_slice() };
+                        let sa = &sa_ptr;
                         if omp_thread_num < omp_num_threads - 1 {
-                            state.position = gather_marked_lms_suffixes(
-                                sa,
-                                m,
-                                m_fast + omp_block_start + omp_block_size,
-                                omp_block_start,
-                                omp_block_size,
-                            );
+                            state.position = unsafe {
+                                gather_marked_lms_suffixes(
+                                    sa,
+                                    m,
+                                    m_fast + omp_block_start + omp_block_size,
+                                    omp_block_start,
+                                    omp_block_size,
+                                )
+                            };
                             state.count =
                                 m_fast + omp_block_start + omp_block_size - state.position;
                         } else {
-                            state.position = gather_marked_lms_suffixes(
-                                sa,
-                                m,
-                                n_fast + fs as FastSint,
-                                omp_block_start,
-                                omp_block_size,
-                            );
+                            state.position = unsafe {
+                                gather_marked_lms_suffixes(
+                                    sa,
+                                    m,
+                                    n_fast + fs as FastSint,
+                                    omp_block_start,
+                                    omp_block_size,
+                                )
+                            };
                             state.count = n_fast + fs as FastSint - state.position;
                         }
                     });
@@ -7084,8 +7060,7 @@ pub fn gather_marked_lms_suffixes_omp(
 }
 
 /// Internal helper: renumber and gather lms suffixes (OpenMP variant).
-#[doc(hidden)]
-pub fn renumber_and_gather_lms_suffixes_omp(
+fn renumber_and_gather_lms_suffixes_omp(
     sa: &mut [SaSint],
     n: SaSint,
     m: SaSint,
@@ -7112,9 +7087,10 @@ pub fn renumber_and_gather_lms_suffixes_omp(
 }
 
 /// Internal helper: renumber distinct lms suffixes 32s 4k.
-#[doc(hidden)]
-pub fn renumber_distinct_lms_suffixes_32s_4k(
-    sa: &mut [SaSint],
+// SAFETY requirement: the caller owns the worker's output slots, and
+// any inputs outside those slots have no concurrent writer.
+unsafe fn renumber_distinct_lms_suffixes_32s_4k(
+    sa: &SyncMutPtr<'_, SaSint>,
     m: SaSint,
     mut name: SaSint,
     omp_block_start: FastSint,
@@ -7128,7 +7104,6 @@ pub fn renumber_distinct_lms_suffixes_32s_4k(
     let m_usize = usize::try_from(m).expect("m must be non-negative");
     let start = usize::try_from(omp_block_start).expect("omp_block_start must be non-negative");
     let size = usize::try_from(omp_block_size).expect("omp_block_size must be non-negative");
-    let (sa_head, sam) = sa.split_at_mut(m_usize);
     let mut i = start;
     let mut j = start
         .saturating_add(size)
@@ -7138,32 +7113,52 @@ pub fn renumber_distinct_lms_suffixes_32s_4k(
     let mut p2;
     let mut p3 = 0;
 
-    let sa_head_ptr = sa_head.as_ptr();
-    let sam_ptr = sam.as_ptr();
+    let sa_head_ptr = sa.as_ptr();
+    let sam_ptr = sa.as_ptr().wrapping_add(m_usize);
     while i < j {
         libsais_prefetchw(sa_head_ptr.wrapping_add(i + 2 * prefetch_distance));
         for lookahead in 0..4 {
-            let v = (sa_head[i + prefetch_distance + lookahead] & SAINT_MAX) >> 1;
+            let v = (unsafe { sa.read(i + prefetch_distance + lookahead) } & SAINT_MAX) >> 1;
             libsais_prefetchw(sam_ptr.wrapping_add(v as usize));
         }
-        p0 = sa_head[i];
-        sa_head[i] = p0 & SAINT_MAX;
-        sam[(sa_head[i] >> 1) as usize] = name | (p0 & p3 & SAINT_MIN);
+        p0 = unsafe { sa.read(i) };
+        unsafe { sa.write(i, p0 & SAINT_MAX) };
+        unsafe {
+            sa.write(
+                m_usize + (sa.read(i) >> 1) as usize,
+                name | (p0 & p3 & SAINT_MIN),
+            )
+        };
         name += SaSint::from(p0 < 0);
 
-        p1 = sa_head[i + 1];
-        sa_head[i + 1] = p1 & SAINT_MAX;
-        sam[(sa_head[i + 1] >> 1) as usize] = name | (p1 & p0 & SAINT_MIN);
+        p1 = unsafe { sa.read(i + 1) };
+        unsafe { sa.write(i + 1, p1 & SAINT_MAX) };
+        unsafe {
+            sa.write(
+                m_usize + (sa.read(i + 1) >> 1) as usize,
+                name | (p1 & p0 & SAINT_MIN),
+            )
+        };
         name += SaSint::from(p1 < 0);
 
-        p2 = sa_head[i + 2];
-        sa_head[i + 2] = p2 & SAINT_MAX;
-        sam[(sa_head[i + 2] >> 1) as usize] = name | (p2 & p1 & SAINT_MIN);
+        p2 = unsafe { sa.read(i + 2) };
+        unsafe { sa.write(i + 2, p2 & SAINT_MAX) };
+        unsafe {
+            sa.write(
+                m_usize + (sa.read(i + 2) >> 1) as usize,
+                name | (p2 & p1 & SAINT_MIN),
+            )
+        };
         name += SaSint::from(p2 < 0);
 
-        p3 = sa_head[i + 3];
-        sa_head[i + 3] = p3 & SAINT_MAX;
-        sam[(sa_head[i + 3] >> 1) as usize] = name | (p3 & p2 & SAINT_MIN);
+        p3 = unsafe { sa.read(i + 3) };
+        unsafe { sa.write(i + 3, p3 & SAINT_MAX) };
+        unsafe {
+            sa.write(
+                m_usize + (sa.read(i + 3) >> 1) as usize,
+                name | (p3 & p2 & SAINT_MIN),
+            )
+        };
         name += SaSint::from(p3 < 0);
 
         i += 4;
@@ -7172,9 +7167,14 @@ pub fn renumber_distinct_lms_suffixes_32s_4k(
     j = start + size;
     while i < j {
         p2 = p3;
-        p3 = sa_head[i];
-        sa_head[i] = p3 & SAINT_MAX;
-        sam[(sa_head[i] >> 1) as usize] = name | (p3 & p2 & SAINT_MIN);
+        p3 = unsafe { sa.read(i) };
+        unsafe { sa.write(i, p3 & SAINT_MAX) };
+        unsafe {
+            sa.write(
+                m_usize + (sa.read(i) >> 1) as usize,
+                name | (p3 & p2 & SAINT_MIN),
+            )
+        };
         name += SaSint::from(p3 < 0);
         i += 1;
     }
@@ -7183,8 +7183,7 @@ pub fn renumber_distinct_lms_suffixes_32s_4k(
 }
 
 /// Internal helper: mark distinct lms suffixes 32s.
-#[doc(hidden)]
-pub fn mark_distinct_lms_suffixes_32s(
+fn mark_distinct_lms_suffixes_32s(
     sa: &mut [SaSint],
     m: SaSint,
     omp_block_start: FastSint,
@@ -7232,8 +7231,7 @@ pub fn mark_distinct_lms_suffixes_32s(
 }
 
 /// Internal helper: clamp lms suffixes length 32s.
-#[doc(hidden)]
-pub fn clamp_lms_suffixes_length_32s(
+fn clamp_lms_suffixes_length_32s(
     sa: &mut [SaSint],
     m: SaSint,
     omp_block_start: FastSint,
@@ -7274,8 +7272,7 @@ pub fn clamp_lms_suffixes_length_32s(
 }
 
 /// Internal helper: renumber distinct lms suffixes 32s 4k (OpenMP variant).
-#[doc(hidden)]
-pub fn renumber_distinct_lms_suffixes_32s_4k_omp(
+fn renumber_distinct_lms_suffixes_32s_4k_omp(
     sa: &mut [SaSint],
     m: SaSint,
     threads: SaSint,
@@ -7295,13 +7292,15 @@ pub fn renumber_distinct_lms_suffixes_32s_4k_omp(
     let name = if omp_num_threads == 1 {
         let omp_block_start = 0usize;
         let omp_block_size = m_usize - omp_block_start;
-        renumber_distinct_lms_suffixes_32s_4k(
-            sa,
-            m,
-            1,
-            omp_block_start as FastSint,
-            omp_block_size as FastSint,
-        )
+        unsafe {
+            renumber_distinct_lms_suffixes_32s_4k(
+                &SyncMutPtr::new(sa),
+                m,
+                1,
+                omp_block_start as FastSint,
+                omp_block_size as FastSint,
+            )
+        }
     } else {
         {
             let sa_ro: &[SaSint] = sa;
@@ -7335,28 +7334,30 @@ pub fn renumber_distinct_lms_suffixes_32s_4k_omp(
             let sa_ptr = SyncMutPtr::new(sa);
             let counts_ref: &[FastSint] = &counts;
             for_each_thread(omp_num_threads, |omp_thread_num| {
-                        let omp_block_start = omp_thread_num * omp_block_stride;
-                        let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                            omp_block_stride
-                        } else {
-                            m_usize - omp_block_start
-                        };
+                let omp_block_start = omp_thread_num * omp_block_stride;
+                let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                    omp_block_stride
+                } else {
+                    m_usize - omp_block_start
+                };
 
-                        let mut count: FastSint = 1;
-                        for t in 0..omp_thread_num {
-                            count += counts_ref[t];
-                        }
+                let mut count: FastSint = 1;
+                for t in 0..omp_thread_num {
+                    count += counts_ref[t];
+                }
 
-                        // SAFETY: per-thread disjoint sa block.
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        let _ = renumber_distinct_lms_suffixes_32s_4k(
-                            sa,
-                            m,
-                            count as SaSint,
-                            omp_block_start as FastSint,
-                            omp_block_size as FastSint,
-                        );
-                    });
+                // SAFETY: per-thread disjoint sa block.
+                let sa = &sa_ptr;
+                let _ = unsafe {
+                    renumber_distinct_lms_suffixes_32s_4k(
+                        sa,
+                        m,
+                        count as SaSint,
+                        omp_block_start as FastSint,
+                        omp_block_size as FastSint,
+                    )
+                };
+            });
         }
         name
     };
@@ -7365,13 +7366,7 @@ pub fn renumber_distinct_lms_suffixes_32s_4k_omp(
 }
 
 /// Internal helper: mark distinct lms suffixes 32s (OpenMP variant).
-#[doc(hidden)]
-pub fn mark_distinct_lms_suffixes_32s_omp(
-    sa: &mut [SaSint],
-    n: SaSint,
-    m: SaSint,
-    threads: SaSint,
-) {
+fn mark_distinct_lms_suffixes_32s_omp(sa: &mut [SaSint], n: SaSint, m: SaSint, threads: SaSint) {
     let half_n = usize::try_from(n >> 1).expect("n must be non-negative");
     let omp_num_threads = if threads > 1 && n >= 131_072 {
         usize::try_from(threads)
@@ -7385,27 +7380,22 @@ pub fn mark_distinct_lms_suffixes_32s_omp(
     {
         let sa_ptr = SyncMutPtr::new(sa);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        half_n - omp_block_start
-                    };
-                    // SAFETY: per-thread disjoint sa block.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    mark_distinct_lms_suffixes_32s(
-                        sa,
-                        m,
-                        omp_block_start as FastSint,
-                        omp_block_size as FastSint,
-                    );
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                half_n - omp_block_start
+            };
+            // SAFETY: per-thread disjoint sa block.
+            let start = m as usize + omp_block_start;
+            let sa = unsafe { sa_ptr.slice_mut(start..start + omp_block_size) };
+            mark_distinct_lms_suffixes_32s(sa, 0, 0, omp_block_size as FastSint);
+        });
     }
 }
 
 /// Internal helper: clamp lms suffixes length 32s (OpenMP variant).
-#[doc(hidden)]
-pub fn clamp_lms_suffixes_length_32s_omp(sa: &mut [SaSint], n: SaSint, m: SaSint, threads: SaSint) {
+fn clamp_lms_suffixes_length_32s_omp(sa: &mut [SaSint], n: SaSint, m: SaSint, threads: SaSint) {
     let half_n = usize::try_from(n >> 1).expect("n must be non-negative");
     let omp_num_threads = if threads > 1 && n >= 131_072 {
         usize::try_from(threads)
@@ -7419,27 +7409,22 @@ pub fn clamp_lms_suffixes_length_32s_omp(sa: &mut [SaSint], n: SaSint, m: SaSint
     {
         let sa_ptr = SyncMutPtr::new(sa);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        half_n - omp_block_start
-                    };
-                    // SAFETY: per-thread disjoint sa block.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    clamp_lms_suffixes_length_32s(
-                        sa,
-                        m,
-                        omp_block_start as FastSint,
-                        omp_block_size as FastSint,
-                    );
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                half_n - omp_block_start
+            };
+            // SAFETY: per-thread disjoint sa block.
+            let start = m as usize + omp_block_start;
+            let sa = unsafe { sa_ptr.slice_mut(start..start + omp_block_size) };
+            clamp_lms_suffixes_length_32s(sa, 0, 0, omp_block_size as FastSint);
+        });
     }
 }
 
 /// Internal helper: renumber and mark distinct lms suffixes 32s 4k (OpenMP variant).
-#[doc(hidden)]
-pub fn renumber_and_mark_distinct_lms_suffixes_32s_4k_omp(
+fn renumber_and_mark_distinct_lms_suffixes_32s_4k_omp(
     sa: &mut [SaSint],
     n: SaSint,
     m: SaSint,
@@ -7459,8 +7444,7 @@ pub fn renumber_and_mark_distinct_lms_suffixes_32s_4k_omp(
 }
 
 /// Internal helper: renumber and mark distinct lms suffixes 32s 1k (OpenMP variant).
-#[doc(hidden)]
-pub fn renumber_and_mark_distinct_lms_suffixes_32s_1k_omp(
+fn renumber_and_mark_distinct_lms_suffixes_32s_1k_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -7592,51 +7576,35 @@ pub fn renumber_and_mark_distinct_lms_suffixes_32s_1k_omp(
 }
 
 /// Internal helper: reconstruct lms suffixes.
-#[doc(hidden)]
-pub fn reconstruct_lms_suffixes(
-    sa: &mut [SaSint],
-    n: SaSint,
-    m: SaSint,
-    omp_block_start: FastSint,
-    omp_block_size: FastSint,
-) {
-    if omp_block_size <= 0 {
-        return;
-    }
-
+fn reconstruct_lms_suffixes(sa: &mut [SaSint], source: &[SaSint]) {
     let prefetch_distance: FastSint = 64;
     // Checked once so the look-ahead reads in the loop below do not have to be.
-    assert!(
-        (omp_block_start + omp_block_size) as usize <= sa.len(),
-        "block must lie inside the suffix array"
-    );
-    let base = (n - m) as usize;
-    let mut i = omp_block_start;
-    let mut j = omp_block_start + omp_block_size - prefetch_distance - 3;
+    let mut i = 0;
+    let mut j = sa.len() as FastSint - prefetch_distance - 3;
 
     let sa_ptr_ro = sa.as_ptr();
-    let sanm_base = (n - m) as isize;
+    let source_ptr = source.as_ptr();
     while i < j {
         libsais_prefetchw(sa_ptr_ro.wrapping_offset(i + 2 * prefetch_distance));
         for lookahead in 0..4 {
             // SAFETY: `j` stops `prefetch_distance + 3` short of
-            // `omp_block_start + omp_block_size` and `lookahead` is at most 3,
+            // `sa.len() as FastSint` and `lookahead` is at most 3,
             // so the largest index formed here is
-            // `omp_block_start + omp_block_size - 1`, which the assertion above
+            // `sa.len() as FastSint - 1`, which the assertion above
             // puts inside `sa`. The read only computes a prefetch address.
             let v =
                 unsafe { *sa.get_unchecked((i + prefetch_distance + lookahead) as usize) } as isize;
-            libsais_prefetchr(sa_ptr_ro.wrapping_offset(sanm_base + v));
+            libsais_prefetchr(source_ptr.wrapping_offset(v));
         }
         let iu = i as usize;
         let s0 = sa[iu] as usize;
         let s1 = sa[iu + 1] as usize;
         let s2 = sa[iu + 2] as usize;
         let s3 = sa[iu + 3] as usize;
-        sa[iu] = sa[base + s0];
-        sa[iu + 1] = sa[base + s1];
-        sa[iu + 2] = sa[base + s2];
-        sa[iu + 3] = sa[base + s3];
+        sa[iu] = source[s0];
+        sa[iu + 1] = source[s1];
+        sa[iu + 2] = source[s2];
+        sa[iu + 3] = source[s3];
         i += 4;
     }
 
@@ -7644,49 +7612,30 @@ pub fn reconstruct_lms_suffixes(
     while i < j {
         let iu = i as usize;
         let s = sa[iu] as usize;
-        sa[iu] = sa[base + s];
+        sa[iu] = source[s];
         i += 1;
     }
 }
 
 /// Internal helper: reconstruct lms suffixes (OpenMP variant).
-#[doc(hidden)]
-pub fn reconstruct_lms_suffixes_omp(sa: &mut [SaSint], n: SaSint, m: SaSint, threads: SaSint) {
-    let m_usize = usize::try_from(m).expect("m must be non-negative");
-    let omp_num_threads = if threads > 1 && m >= 65_536 {
-        usize::try_from(threads)
-            .expect("threads must be non-negative")
-            .max(1)
-    } else {
-        1
-    };
-    let omp_block_stride = (m_usize / omp_num_threads) & !15usize;
-
-    {
-        let sa_ptr = SyncMutPtr::new(sa);
-        for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        m_usize - omp_block_start
-                    };
-                    // SAFETY: per-thread disjoint sa block.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    reconstruct_lms_suffixes(
-                        sa,
-                        n,
-                        m,
-                        omp_block_start as FastSint,
-                        omp_block_size as FastSint,
-                    );
-                });
+fn reconstruct_lms_suffixes_omp(sa: &mut [SaSint], n: SaSint, m: SaSint, threads: SaSint) {
+    let count = usize::try_from(m).expect("m must be non-negative");
+    let source_start = usize::try_from(n - m).expect("source start must be non-negative");
+    let (destination, source) = sa.split_at_mut(source_start);
+    let destination = &mut destination[..count];
+    if threads <= 1 || count < 65_536 {
+        reconstruct_lms_suffixes(destination, source);
+        return;
     }
+
+    let chunk_size = ((count / threads as usize) & !15).max(16);
+    destination.par_chunks_mut(chunk_size).for_each(|chunk| {
+        reconstruct_lms_suffixes(chunk, source);
+    });
 }
 
 /// Internal helper: place lms suffixes interval 8u.
-#[doc(hidden)]
-pub fn place_lms_suffixes_interval_8u(
+fn place_lms_suffixes_interval_8u(
     sa: &mut [SaSint],
     n: SaSint,
     mut m: SaSint,
@@ -7728,8 +7677,7 @@ pub fn place_lms_suffixes_interval_8u(
 }
 
 /// Internal helper: place lms suffixes interval 32s 4k.
-#[doc(hidden)]
-pub fn place_lms_suffixes_interval_32s_4k(
+fn place_lms_suffixes_interval_32s_4k(
     sa: &mut [SaSint],
     n: SaSint,
     k: SaSint,
@@ -7764,8 +7712,7 @@ pub fn place_lms_suffixes_interval_32s_4k(
 }
 
 /// Internal helper: place lms suffixes interval 32s 2k.
-#[doc(hidden)]
-pub fn place_lms_suffixes_interval_32s_2k(
+fn place_lms_suffixes_interval_32s_2k(
     sa: &mut [SaSint],
     n: SaSint,
     k: SaSint,
@@ -7805,8 +7752,7 @@ pub fn place_lms_suffixes_interval_32s_2k(
 }
 
 /// Internal helper: place lms suffixes interval 32s 1k.
-#[doc(hidden)]
-pub fn place_lms_suffixes_interval_32s_1k(
+fn place_lms_suffixes_interval_32s_1k(
     t: &[SaSint],
     sa: &mut [SaSint],
     k: SaSint,
@@ -7839,8 +7785,7 @@ pub fn place_lms_suffixes_interval_32s_1k(
 }
 
 /// Internal helper: place lms suffixes histogram 32s 6k.
-#[doc(hidden)]
-pub fn place_lms_suffixes_histogram_32s_6k(
+fn place_lms_suffixes_histogram_32s_6k(
     sa: &mut [SaSint],
     n: SaSint,
     k: SaSint,
@@ -7873,8 +7818,7 @@ pub fn place_lms_suffixes_histogram_32s_6k(
 }
 
 /// Internal helper: place lms suffixes histogram 32s 4k.
-#[doc(hidden)]
-pub fn place_lms_suffixes_histogram_32s_4k(
+fn place_lms_suffixes_histogram_32s_4k(
     sa: &mut [SaSint],
     n: SaSint,
     k: SaSint,
@@ -7907,8 +7851,7 @@ pub fn place_lms_suffixes_histogram_32s_4k(
 }
 
 /// Internal helper: place lms suffixes histogram 32s 2k.
-#[doc(hidden)]
-pub fn place_lms_suffixes_histogram_32s_2k(
+fn place_lms_suffixes_histogram_32s_2k(
     sa: &mut [SaSint],
     n: SaSint,
     k: SaSint,
@@ -7946,8 +7889,7 @@ pub fn place_lms_suffixes_histogram_32s_2k(
 }
 
 /// Internal helper: final bwt scan left to right 8u.
-#[doc(hidden)]
-pub fn final_bwt_scan_left_to_right_8u(
+fn final_bwt_scan_left_to_right_8u(
     t: &[u8],
     sa: &mut [SaSint],
     induction_bucket: &mut [SaSint],
@@ -7979,8 +7921,7 @@ pub fn final_bwt_scan_left_to_right_8u(
 }
 
 /// Internal helper: final bwt aux scan left to right 8u.
-#[doc(hidden)]
-pub fn final_bwt_aux_scan_left_to_right_8u(
+fn final_bwt_aux_scan_left_to_right_8u(
     t: &[u8],
     sa: &mut [SaSint],
     rm: SaSint,
@@ -8019,8 +7960,7 @@ pub fn final_bwt_aux_scan_left_to_right_8u(
 }
 
 /// Internal helper: final sorting scan left to right 8u.
-#[doc(hidden)]
-pub fn final_sorting_scan_left_to_right_8u(
+fn final_sorting_scan_left_to_right_8u(
     t: &[u8],
     sa: &mut [SaSint],
     induction_bucket: &mut [SaSint],
@@ -8113,8 +8053,7 @@ pub fn final_sorting_scan_left_to_right_8u(
 }
 
 /// Internal helper: final sorting scan left to right 32s.
-#[doc(hidden)]
-pub fn final_sorting_scan_left_to_right_32s(
+fn final_sorting_scan_left_to_right_32s(
     t: &[SaSint],
     sa: &mut [SaSint],
     induction_bucket: &mut [SaSint],
@@ -8215,8 +8154,7 @@ pub fn final_sorting_scan_left_to_right_32s(
 }
 
 /// Internal helper: final bwt scan left to right 8u block prepare.
-#[doc(hidden)]
-pub fn final_bwt_scan_left_to_right_8u_block_prepare(
+fn final_bwt_scan_left_to_right_8u_block_prepare(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -8256,8 +8194,7 @@ pub fn final_bwt_scan_left_to_right_8u_block_prepare(
 }
 
 /// Internal helper: final sorting scan left to right 8u block prepare.
-#[doc(hidden)]
-pub fn final_sorting_scan_left_to_right_8u_block_prepare(
+fn final_sorting_scan_left_to_right_8u_block_prepare(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -8360,9 +8297,10 @@ pub fn final_sorting_scan_left_to_right_8u_block_prepare(
 }
 
 /// Internal helper: final order scan left to right 8u block place.
-#[doc(hidden)]
-pub fn final_order_scan_left_to_right_8u_block_place(
-    sa: &mut [SaSint],
+// SAFETY requirement: bucket allocation assigns exclusive destinations to
+// this worker, and every sampled index belongs to this worker.
+unsafe fn final_order_scan_left_to_right_8u_block_place(
+    sa: &SyncMutPtr<'_, SaSint>,
     buckets: &mut [SaSint],
     cache: &[ThreadCache],
     count: FastSint,
@@ -8375,17 +8313,18 @@ pub fn final_order_scan_left_to_right_8u_block_place(
     for entry in &cache[..count_usize] {
         let symbol = usize::try_from(entry.symbol).expect("cache symbol must be non-negative");
         let slot = usize::try_from(buckets[symbol]).expect("bucket slot must be non-negative");
-        sa[slot] = entry.index;
+        unsafe { sa.write(slot, entry.index) };
         buckets[symbol] += 1;
     }
 }
 
 /// Internal helper: final bwt aux scan left to right 8u block place.
-#[doc(hidden)]
-pub fn final_bwt_aux_scan_left_to_right_8u_block_place(
-    sa: &mut [SaSint],
+// SAFETY requirement: bucket allocation assigns exclusive destinations to
+// this worker, and every sampled index belongs to this worker.
+unsafe fn final_bwt_aux_scan_left_to_right_8u_block_place(
+    sa: &SyncMutPtr<'_, SaSint>,
     rm: SaSint,
-    i_out: &mut [SaSint],
+    i_out: &SyncMutPtr<'_, SaSint>,
     buckets: &mut [SaSint],
     cache: &[ThreadCache],
     count: FastSint,
@@ -8398,19 +8337,18 @@ pub fn final_bwt_aux_scan_left_to_right_8u_block_place(
     for entry in &cache[..count_usize] {
         let symbol = usize::try_from(entry.symbol).expect("cache symbol must be non-negative");
         let slot = usize::try_from(buckets[symbol]).expect("bucket slot must be non-negative");
-        sa[slot] = entry.index;
+        unsafe { sa.write(slot, entry.index) };
         buckets[symbol] += 1;
         if (entry.index & rm) == 0 {
             let sample_index = usize::try_from((entry.index & SAINT_MAX) / (rm + 1))
                 .expect("sample index must be non-negative");
-            i_out[sample_index] = buckets[symbol];
+            unsafe { i_out.write(sample_index, buckets[symbol]) };
         }
     }
 }
 
 /// Internal helper: final sorting scan left to right 32s block gather.
-#[doc(hidden)]
-pub fn final_sorting_scan_left_to_right_32s_block_gather(
+fn final_sorting_scan_left_to_right_32s_block_gather(
     t: &[SaSint],
     sa: &mut [SaSint],
     cache: &mut [ThreadCache],
@@ -8510,8 +8448,7 @@ pub fn final_sorting_scan_left_to_right_32s_block_gather(
 }
 
 /// Internal helper: final sorting scan left to right 32s block sort.
-#[doc(hidden)]
-pub fn final_sorting_scan_left_to_right_32s_block_sort(
+fn final_sorting_scan_left_to_right_32s_block_sort(
     t: &[SaSint],
     induction_bucket: &mut [SaSint],
     cache: &mut [ThreadCache],
@@ -8607,8 +8544,7 @@ pub fn final_sorting_scan_left_to_right_32s_block_sort(
 }
 
 /// Internal helper: final bwt scan left to right 8u block (OpenMP variant).
-#[doc(hidden)]
-pub fn final_bwt_scan_left_to_right_8u_block_omp(
+fn final_bwt_scan_left_to_right_8u_block_omp(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -8657,14 +8593,15 @@ pub fn final_bwt_scan_left_to_right_8u_block_omp(
                     // sa within its own sub-block, and those ranges are disjoint
                     // by construction of omp_block_stride. This is the invariant
                     // the C original relies on inside `#pragma omp parallel`.
-                    let sa = unsafe { sa_ptr.as_slice() };
+                    let start = block_start_usize + relative_start;
+                    let sa = unsafe { sa_ptr.slice_mut(start..start + size) };
                     state.count = final_bwt_scan_left_to_right_8u_block_prepare(
                         t,
                         sa,
                         k,
                         &mut state.buckets,
                         &mut state.cache,
-                        (block_start_usize + relative_start) as FastSint,
+                        0,
                         size as FastSint,
                     );
                 });
@@ -8689,21 +8626,21 @@ pub fn final_bwt_scan_left_to_right_8u_block_omp(
                     // SAFETY: each thread writes only to sa positions drawn from
                     // its own state.buckets, which the serial merge above
                     // partitioned so distinct threads produce disjoint positions.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    final_order_scan_left_to_right_8u_block_place(
-                        sa,
-                        &mut state.buckets,
-                        &state.cache,
-                        state.count,
-                    );
+                    unsafe {
+                        final_order_scan_left_to_right_8u_block_place(
+                            &sa_ptr,
+                            &mut state.buckets,
+                            &state.cache,
+                            state.count,
+                        );
+                    }
                 });
         });
     }
 }
 
 /// Internal helper: final bwt aux scan left to right 8u block (OpenMP variant).
-#[doc(hidden)]
-pub fn final_bwt_aux_scan_left_to_right_8u_block_omp(
+fn final_bwt_aux_scan_left_to_right_8u_block_omp(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -8762,14 +8699,15 @@ pub fn final_bwt_aux_scan_left_to_right_8u_block_omp(
                     // sa within its own sub-block, and those ranges are disjoint
                     // by construction of omp_block_stride. This is the invariant
                     // the C original relies on inside `#pragma omp parallel`.
-                    let sa = unsafe { sa_ptr.as_slice() };
+                    let start = block_start_usize + relative_start;
+                    let sa = unsafe { sa_ptr.slice_mut(start..start + size) };
                     state.count = final_bwt_scan_left_to_right_8u_block_prepare(
                         t,
                         sa,
                         k,
                         &mut state.buckets,
                         &mut state.cache,
-                        (block_start_usize + relative_start) as FastSint,
+                        0,
                         size as FastSint,
                     );
                 });
@@ -8797,24 +8735,23 @@ pub fn final_bwt_aux_scan_left_to_right_8u_block_omp(
                     // partitioned so distinct threads produce disjoint positions.
                     // i_out is written only at index p / (rm + 1) for
                     // suffix positions p distinct across threads.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    let i_out = unsafe { i_out_ptr.as_slice() };
-                    final_bwt_aux_scan_left_to_right_8u_block_place(
-                        sa,
-                        rm,
-                        i_out,
-                        &mut state.buckets,
-                        &state.cache,
-                        state.count,
-                    );
+                    unsafe {
+                        final_bwt_aux_scan_left_to_right_8u_block_place(
+                            &sa_ptr,
+                            rm,
+                            &i_out_ptr,
+                            &mut state.buckets,
+                            &state.cache,
+                            state.count,
+                        );
+                    }
                 });
         });
     }
 }
 
 /// Internal helper: final sorting scan left to right 8u block (OpenMP variant).
-#[doc(hidden)]
-pub fn final_sorting_scan_left_to_right_8u_block_omp(
+fn final_sorting_scan_left_to_right_8u_block_omp(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -8849,28 +8786,29 @@ pub fn final_sorting_scan_left_to_right_8u_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let state_ptr = SyncMutPtr::new(thread_state);
         for_each_thread(omp_num_threads, |thread_num| {
-                let relative_start = thread_num * omp_block_stride;
-                let size = if thread_num + 1 < omp_num_threads {
-                    omp_block_stride
-                } else {
-                    block_size_usize - relative_start
-                };
-                // SAFETY: each worker mutates one ThreadState slot and its
-                // matching SA subrange, following the upstream OpenMP
-                // block partitioning.
-                let sa = unsafe { sa_ptr.as_slice() };
-                let states = unsafe { state_ptr.as_slice() };
-                let state = &mut states[thread_num];
-                state.count = final_sorting_scan_left_to_right_8u_block_prepare(
-                    t,
-                    sa,
-                    k,
-                    &mut state.buckets,
-                    &mut state.cache,
-                    block_start + relative_start as FastSint,
-                    size as FastSint,
-                );
-            });
+            let relative_start = thread_num * omp_block_stride;
+            let size = if thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - relative_start
+            };
+            // SAFETY: each worker mutates one ThreadState slot and its
+            // matching SA subrange, following the upstream OpenMP
+            // block partitioning.
+            let start = block_start as usize + relative_start;
+            let sa = unsafe { sa_ptr.slice_mut(start..start + size) };
+            // SAFETY: this worker owns the corresponding thread state.
+            let state = &mut unsafe { state_ptr.slice_mut(thread_num..thread_num + 1) }[0];
+            state.count = final_sorting_scan_left_to_right_8u_block_prepare(
+                t,
+                sa,
+                k,
+                &mut state.buckets,
+                &mut state.cache,
+                0,
+                size as FastSint,
+            );
+        });
     }
 
     for state in thread_state.iter_mut().take(omp_num_threads) {
@@ -8886,25 +8824,26 @@ pub fn final_sorting_scan_left_to_right_8u_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let state_ptr = SyncMutPtr::new(thread_state);
         for_each_thread(omp_num_threads, |thread_num| {
-                // SAFETY: bucket prefixing assigns disjoint SA slots to
-                // each thread's cache entries, matching the C OpenMP
-                // barrier before placement.
-                let sa = unsafe { sa_ptr.as_slice() };
-                let states = unsafe { state_ptr.as_slice() };
-                let state = &mut states[thread_num];
+            // SAFETY: bucket prefixing assigns disjoint SA slots to
+            // each thread's cache entries, matching the C OpenMP
+            // barrier before placement.
+            // SAFETY: this worker owns the corresponding thread state.
+            let state = &mut unsafe { state_ptr.slice_mut(thread_num..thread_num + 1) }[0];
+            // SAFETY: serial bucket merging assigns exclusive SA destinations.
+            unsafe {
                 final_order_scan_left_to_right_8u_block_place(
-                    sa,
+                    &sa_ptr,
                     &mut state.buckets,
                     &state.cache,
                     state.count,
                 );
-            });
+            }
+        });
     }
 }
 
 /// Internal helper: final sorting scan left to right 32s block (OpenMP variant).
-#[doc(hidden)]
-pub fn final_sorting_scan_left_to_right_32s_block_omp(
+fn final_sorting_scan_left_to_right_32s_block_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     buckets: &mut [SaSint],
@@ -8930,54 +8869,52 @@ pub fn final_sorting_scan_left_to_right_32s_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    // SAFETY: each worker gathers a disjoint SA range into the
-                    // matching disjoint cache range. The full cache remains
-                    // block-relative for the later serial sort stage.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    let cache = unsafe { cache_ptr.as_slice() };
-                    final_sorting_scan_left_to_right_32s_block_gather(
-                        t,
-                        sa,
-                        &mut cache[omp_block_start..omp_block_start + omp_block_size],
-                        block_start + omp_block_start as FastSint,
-                        omp_block_size as FastSint,
-                    );
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            // SAFETY: each worker gathers a disjoint SA range into the
+            // matching disjoint cache range. The full cache remains
+            // block-relative for the later serial sort stage.
+            let sa_start = block_start as usize + omp_block_start;
+            let sa = unsafe { sa_ptr.slice_mut(sa_start..sa_start + omp_block_size) };
+            let cache =
+                unsafe { cache_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size) };
+            final_sorting_scan_left_to_right_32s_block_gather(
+                t,
+                sa,
+                cache,
+                0,
+                omp_block_size as FastSint,
+            );
+        });
     }
     final_sorting_scan_left_to_right_32s_block_sort(t, buckets, cache, block_start, block_size);
     {
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    // SAFETY: each thread compacts cache[omp_block_start..+omp_block_size]
-                    // (disjoint) and writes sa at symbol-indexed positions established by sort.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    let cache = unsafe { cache_ptr.as_slice() };
-                    compact_and_place_cached_suffixes(
-                        sa,
-                        cache,
-                        omp_block_start as FastSint,
-                        omp_block_size as FastSint,
-                    );
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            // SAFETY: each thread compacts cache[omp_block_start..+omp_block_size]
+            // (disjoint) and writes sa at symbol-indexed positions established by sort.
+            let end = omp_block_start + omp_block_size;
+            unsafe {
+                let cache = cache_ptr.slice_mut(omp_block_start..end);
+                compact_and_place_cached_suffixes(sa_ptr.as_ptr(), cache);
+            }
+        });
     }
 }
 
 /// Internal helper: final bwt scan left to right 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn final_bwt_scan_left_to_right_8u_omp(
+fn final_bwt_scan_left_to_right_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     n: FastSint,
@@ -9042,8 +8979,7 @@ pub fn final_bwt_scan_left_to_right_8u_omp(
 }
 
 /// Internal helper: final bwt aux scan left to right 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn final_bwt_aux_scan_left_to_right_8u_omp(
+fn final_bwt_aux_scan_left_to_right_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     n: FastSint,
@@ -9118,8 +9054,7 @@ pub fn final_bwt_aux_scan_left_to_right_8u_omp(
 }
 
 /// Internal helper: final sorting scan left to right 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn final_sorting_scan_left_to_right_8u_omp(
+fn final_sorting_scan_left_to_right_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     n: FastSint,
@@ -9184,8 +9119,7 @@ pub fn final_sorting_scan_left_to_right_8u_omp(
 }
 
 /// Internal helper: final sorting scan left to right 32s (OpenMP variant).
-#[doc(hidden)]
-pub fn final_sorting_scan_left_to_right_32s_omp(
+fn final_sorting_scan_left_to_right_32s_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -9231,8 +9165,7 @@ pub fn final_sorting_scan_left_to_right_32s_omp(
 }
 
 /// Internal helper: final bwt scan right to left 8u.
-#[doc(hidden)]
-pub fn final_bwt_scan_right_to_left_8u(
+fn final_bwt_scan_right_to_left_8u(
     t: &[u8],
     sa: &mut [SaSint],
     induction_bucket: &mut [SaSint],
@@ -9320,8 +9253,7 @@ pub fn final_bwt_scan_right_to_left_8u(
 }
 
 /// Internal helper: final bwt aux scan right to left 8u.
-#[doc(hidden)]
-pub fn final_bwt_aux_scan_right_to_left_8u(
+fn final_bwt_aux_scan_right_to_left_8u(
     t: &[u8],
     sa: &mut [SaSint],
     rm: SaSint,
@@ -9413,8 +9345,7 @@ pub fn final_bwt_aux_scan_right_to_left_8u(
 }
 
 /// Internal helper: final sorting scan right to left 8u.
-#[doc(hidden)]
-pub fn final_sorting_scan_right_to_left_8u(
+fn final_sorting_scan_right_to_left_8u(
     t: &[u8],
     sa: &mut [SaSint],
     induction_bucket: &mut [SaSint],
@@ -9506,8 +9437,7 @@ pub fn final_sorting_scan_right_to_left_8u(
 }
 
 /// Internal helper: final gsa scan right to left 8u.
-#[doc(hidden)]
-pub fn final_gsa_scan_right_to_left_8u(
+fn final_gsa_scan_right_to_left_8u(
     t: &[u8],
     sa: &mut [SaSint],
     induction_bucket: &mut [SaSint],
@@ -9544,8 +9474,7 @@ pub fn final_gsa_scan_right_to_left_8u(
 }
 
 /// Internal helper: final sorting scan right to left 32s.
-#[doc(hidden)]
-pub fn final_sorting_scan_right_to_left_32s(
+fn final_sorting_scan_right_to_left_32s(
     t: &[SaSint],
     sa: &mut [SaSint],
     induction_bucket: &mut [SaSint],
@@ -9645,8 +9574,7 @@ pub fn final_sorting_scan_right_to_left_32s(
 }
 
 /// Internal helper: final bwt scan right to left 8u block prepare.
-#[doc(hidden)]
-pub fn final_bwt_scan_right_to_left_8u_block_prepare(
+fn final_bwt_scan_right_to_left_8u_block_prepare(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -9684,8 +9612,7 @@ pub fn final_bwt_scan_right_to_left_8u_block_prepare(
 }
 
 /// Internal helper: final bwt aux scan right to left 8u block prepare.
-#[doc(hidden)]
-pub fn final_bwt_aux_scan_right_to_left_8u_block_prepare(
+fn final_bwt_aux_scan_right_to_left_8u_block_prepare(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -9724,8 +9651,7 @@ pub fn final_bwt_aux_scan_right_to_left_8u_block_prepare(
 }
 
 /// Internal helper: final sorting scan right to left 8u block prepare.
-#[doc(hidden)]
-pub fn final_sorting_scan_right_to_left_8u_block_prepare(
+fn final_sorting_scan_right_to_left_8u_block_prepare(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -9837,9 +9763,9 @@ pub fn final_sorting_scan_right_to_left_8u_block_prepare(
 }
 
 /// Internal helper: final order scan right to left 8u block place.
-#[doc(hidden)]
-pub fn final_order_scan_right_to_left_8u_block_place(
-    sa: &mut [SaSint],
+// SAFETY requirement: bucket offsets assign valid, exclusive destinations.
+unsafe fn final_order_scan_right_to_left_8u_block_place(
+    sa: &SyncMutPtr<'_, SaSint>,
     buckets: &mut [SaSint],
     cache: &[ThreadCache],
     count: FastSint,
@@ -9851,7 +9777,7 @@ pub fn final_order_scan_right_to_left_8u_block_place(
     let prefetch_distance = 64usize;
     let cache_ptr = cache.as_ptr();
     let buckets_ptr = buckets.as_mut_ptr();
-    let sa_ptr = sa.as_mut_ptr();
+    let sa_ptr = sa.as_ptr();
     let mut i = 0usize;
     let mut j = count_usize.saturating_sub(3);
     // SAFETY: cache contains `count` entries produced by the matching prepare
@@ -9896,9 +9822,10 @@ pub fn final_order_scan_right_to_left_8u_block_place(
 }
 
 /// Internal helper: final gsa scan right to left 8u block place.
-#[doc(hidden)]
-pub fn final_gsa_scan_right_to_left_8u_block_place(
-    sa: &mut [SaSint],
+// SAFETY requirement: bucket allocation assigns exclusive destinations to
+// this worker, and every sampled index belongs to this worker.
+unsafe fn final_gsa_scan_right_to_left_8u_block_place(
+    sa: &SyncMutPtr<'_, SaSint>,
     buckets: &mut [SaSint],
     cache: &[ThreadCache],
     count: FastSint,
@@ -9912,17 +9839,18 @@ pub fn final_gsa_scan_right_to_left_8u_block_place(
             let symbol = usize::try_from(entry.symbol).expect("cache symbol must be non-negative");
             buckets[symbol] -= 1;
             let slot = usize::try_from(buckets[symbol]).expect("bucket slot must be non-negative");
-            sa[slot] = entry.index;
+            unsafe { sa.write(slot, entry.index) };
         }
     }
 }
 
 /// Internal helper: final bwt aux scan right to left 8u block place.
-#[doc(hidden)]
-pub fn final_bwt_aux_scan_right_to_left_8u_block_place(
-    sa: &mut [SaSint],
+// SAFETY requirement: bucket allocation assigns exclusive destinations to
+// this worker, and every sampled index belongs to this worker.
+unsafe fn final_bwt_aux_scan_right_to_left_8u_block_place(
+    sa: &SyncMutPtr<'_, SaSint>,
     rm: SaSint,
-    i_out: &mut [SaSint],
+    i_out: &SyncMutPtr<'_, SaSint>,
     buckets: &mut [SaSint],
     cache: &[ThreadCache],
     count: FastSint,
@@ -9936,19 +9864,18 @@ pub fn final_bwt_aux_scan_right_to_left_8u_block_place(
         let symbol = usize::try_from(cache[i].symbol).expect("cache symbol must be non-negative");
         buckets[symbol] -= 1;
         let slot = usize::try_from(buckets[symbol]).expect("bucket slot must be non-negative");
-        sa[slot] = cache[i].index;
+        unsafe { sa.write(slot, cache[i].index) };
         if (cache[i + 1].index & rm) == 0 {
             let sample_index = usize::try_from((cache[i + 1].index & SAINT_MAX) / (rm + 1))
                 .expect("sample index must be non-negative");
-            i_out[sample_index] = buckets[symbol] + 1;
+            unsafe { i_out.write(sample_index, buckets[symbol] + 1) };
         }
         i += 2;
     }
 }
 
 /// Internal helper: final sorting scan right to left 32s block gather.
-#[doc(hidden)]
-pub fn final_sorting_scan_right_to_left_32s_block_gather(
+fn final_sorting_scan_right_to_left_32s_block_gather(
     t: &[SaSint],
     sa: &mut [SaSint],
     cache: &mut [ThreadCache],
@@ -10043,8 +9970,7 @@ pub fn final_sorting_scan_right_to_left_32s_block_gather(
 }
 
 /// Internal helper: final sorting scan right to left 32s block sort.
-#[doc(hidden)]
-pub fn final_sorting_scan_right_to_left_32s_block_sort(
+fn final_sorting_scan_right_to_left_32s_block_sort(
     t: &[SaSint],
     induction_bucket: &mut [SaSint],
     cache: &mut [ThreadCache],
@@ -10143,8 +10069,7 @@ pub fn final_sorting_scan_right_to_left_32s_block_sort(
 }
 
 /// Internal helper: final bwt scan right to left 8u block (OpenMP variant).
-#[doc(hidden)]
-pub fn final_bwt_scan_right_to_left_8u_block_omp(
+fn final_bwt_scan_right_to_left_8u_block_omp(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -10196,25 +10121,26 @@ pub fn final_bwt_scan_right_to_left_8u_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let state_ptr = SyncMutPtr::new(thread_state);
         for_each_thread(omp_num_threads, |thread_num| {
-                // SAFETY: bucket prefixing assigns disjoint SA slots to
-                // each thread's cache entries, matching the C OpenMP
-                // barrier before placement.
-                let sa = unsafe { sa_ptr.as_slice() };
-                let states = unsafe { state_ptr.as_slice() };
-                let state = &mut states[thread_num];
+            // SAFETY: bucket prefixing assigns disjoint SA slots to
+            // each thread's cache entries, matching the C OpenMP
+            // barrier before placement.
+            // SAFETY: this worker owns the corresponding thread state.
+            let state = &mut unsafe { state_ptr.slice_mut(thread_num..thread_num + 1) }[0];
+            // SAFETY: serial bucket merging assigns exclusive SA destinations.
+            unsafe {
                 final_order_scan_right_to_left_8u_block_place(
-                    sa,
+                    &sa_ptr,
                     &mut state.buckets,
                     &state.cache,
                     state.count,
                 );
-            });
+            }
+        });
     }
 }
 
 /// Internal helper: final bwt aux scan right to left 8u block (OpenMP variant).
-#[doc(hidden)]
-pub fn final_bwt_aux_scan_right_to_left_8u_block_omp(
+fn final_bwt_aux_scan_right_to_left_8u_block_omp(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -10264,14 +10190,15 @@ pub fn final_bwt_aux_scan_right_to_left_8u_block_omp(
                     // sa within its own sub-block, and those ranges are disjoint
                     // by construction of omp_block_stride. This is the invariant
                     // the C original relies on inside `#pragma omp parallel`.
-                    let sa = unsafe { sa_ptr.as_slice() };
+                    let start = block_start as usize + omp_block_start;
+                    let sa = unsafe { sa_ptr.slice_mut(start..start + omp_block_size) };
                     state.count = final_bwt_aux_scan_right_to_left_8u_block_prepare(
                         t,
                         sa,
                         k,
                         &mut state.buckets,
                         &mut state.cache,
-                        block_start + omp_block_start as FastSint,
+                        0,
                         omp_block_size as FastSint,
                     );
                 });
@@ -10297,24 +10224,23 @@ pub fn final_bwt_aux_scan_right_to_left_8u_block_omp(
                     // partitioned so distinct threads produce disjoint positions.
                     // i_out is written only at index p / (rm + 1) for
                     // suffix positions p distinct across threads.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    let i_out = unsafe { i_out_ptr.as_slice() };
-                    final_bwt_aux_scan_right_to_left_8u_block_place(
-                        sa,
-                        rm,
-                        i_out,
-                        &mut state.buckets,
-                        &state.cache,
-                        state.count,
-                    );
+                    unsafe {
+                        final_bwt_aux_scan_right_to_left_8u_block_place(
+                            &sa_ptr,
+                            rm,
+                            &i_out_ptr,
+                            &mut state.buckets,
+                            &state.cache,
+                            state.count,
+                        );
+                    }
                 });
         });
     }
 }
 
 /// Internal helper: final sorting scan right to left 8u block (OpenMP variant).
-#[doc(hidden)]
-pub fn final_sorting_scan_right_to_left_8u_block_omp(
+fn final_sorting_scan_right_to_left_8u_block_omp(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -10341,28 +10267,29 @@ pub fn final_sorting_scan_right_to_left_8u_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let state_ptr = SyncMutPtr::new(thread_state);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    // SAFETY: each worker mutates one ThreadState slot and its
-                    // matching SA subrange, following the upstream OpenMP
-                    // block partitioning.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    let states = unsafe { state_ptr.as_slice() };
-                    let state = &mut states[omp_thread_num];
-                    state.count = final_sorting_scan_right_to_left_8u_block_prepare(
-                        t,
-                        sa,
-                        k,
-                        &mut state.buckets,
-                        &mut state.cache,
-                        block_start + omp_block_start as FastSint,
-                        omp_block_size as FastSint,
-                    );
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            // SAFETY: each worker mutates one ThreadState slot and its
+            // matching SA subrange, following the upstream OpenMP
+            // block partitioning.
+            let start = block_start as usize + omp_block_start;
+            let sa = unsafe { sa_ptr.slice_mut(start..start + omp_block_size) };
+            // SAFETY: this worker owns the corresponding thread state.
+            let state = &mut unsafe { state_ptr.slice_mut(omp_thread_num..omp_thread_num + 1) }[0];
+            state.count = final_sorting_scan_right_to_left_8u_block_prepare(
+                t,
+                sa,
+                k,
+                &mut state.buckets,
+                &mut state.cache,
+                0,
+                omp_block_size as FastSint,
+            );
+        });
     }
     for state in thread_state.iter_mut().take(omp_num_threads).rev() {
         for c in 0..k_usize {
@@ -10373,18 +10300,20 @@ pub fn final_sorting_scan_right_to_left_8u_block_omp(
         }
     }
     for state in thread_state.iter_mut().take(omp_num_threads) {
-        final_order_scan_right_to_left_8u_block_place(
-            sa,
-            &mut state.buckets,
-            &state.cache,
-            state.count,
-        );
+        // SAFETY: this serial phase owns the suffix array.
+        unsafe {
+            final_order_scan_right_to_left_8u_block_place(
+                &SyncMutPtr::new(sa),
+                &mut state.buckets,
+                &state.cache,
+                state.count,
+            );
+        }
     }
 }
 
 /// Internal helper: final gsa scan right to left 8u block (OpenMP variant).
-#[doc(hidden)]
-pub fn final_gsa_scan_right_to_left_8u_block_omp(
+fn final_gsa_scan_right_to_left_8u_block_omp(
     t: &[u8],
     sa: &mut [SaSint],
     k: SaSint,
@@ -10424,14 +10353,15 @@ pub fn final_gsa_scan_right_to_left_8u_block_omp(
                     // sa within its own sub-block, and those ranges are disjoint
                     // by construction of omp_block_stride. This is the invariant
                     // the C original relies on inside `#pragma omp parallel`.
-                    let sa = unsafe { sa_ptr.as_slice() };
+                    let start = block_start as usize + omp_block_start;
+                    let sa = unsafe { sa_ptr.slice_mut(start..start + omp_block_size) };
                     state.count = final_sorting_scan_right_to_left_8u_block_prepare(
                         t,
                         sa,
                         k,
                         &mut state.buckets,
                         &mut state.cache,
-                        block_start + omp_block_start as FastSint,
+                        0,
                         omp_block_size as FastSint,
                     );
                 });
@@ -10454,21 +10384,21 @@ pub fn final_gsa_scan_right_to_left_8u_block_omp(
                     // SAFETY: each thread writes only to sa positions drawn from
                     // its own state.buckets, which the serial merge above
                     // partitioned so distinct threads produce disjoint positions.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    final_gsa_scan_right_to_left_8u_block_place(
-                        sa,
-                        &mut state.buckets,
-                        &state.cache,
-                        state.count,
-                    );
+                    unsafe {
+                        final_gsa_scan_right_to_left_8u_block_place(
+                            &sa_ptr,
+                            &mut state.buckets,
+                            &state.cache,
+                            state.count,
+                        );
+                    }
                 });
         });
     }
 }
 
 /// Internal helper: final sorting scan right to left 32s block (OpenMP variant).
-#[doc(hidden)]
-pub fn final_sorting_scan_right_to_left_32s_block_omp(
+fn final_sorting_scan_right_to_left_32s_block_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     buckets: &mut [SaSint],
@@ -10494,53 +10424,51 @@ pub fn final_sorting_scan_right_to_left_32s_block_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    // SAFETY: each worker gathers a disjoint SA range into the
-                    // matching disjoint cache range. The full cache remains
-                    // block-relative for the later serial sort stage.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    let cache = unsafe { cache_ptr.as_slice() };
-                    final_sorting_scan_right_to_left_32s_block_gather(
-                        t,
-                        sa,
-                        &mut cache[omp_block_start..omp_block_start + omp_block_size],
-                        block_start + omp_block_start as FastSint,
-                        omp_block_size as FastSint,
-                    );
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            // SAFETY: each worker gathers a disjoint SA range into the
+            // matching disjoint cache range. The full cache remains
+            // block-relative for the later serial sort stage.
+            let sa_start = block_start as usize + omp_block_start;
+            let sa = unsafe { sa_ptr.slice_mut(sa_start..sa_start + omp_block_size) };
+            let cache =
+                unsafe { cache_ptr.slice_mut(omp_block_start..omp_block_start + omp_block_size) };
+            final_sorting_scan_right_to_left_32s_block_gather(
+                t,
+                sa,
+                cache,
+                0,
+                omp_block_size as FastSint,
+            );
+        });
     }
     final_sorting_scan_right_to_left_32s_block_sort(t, buckets, cache, block_start, block_size);
     {
         let sa_ptr = SyncMutPtr::new(sa);
         let cache_ptr = SyncMutPtr::new(cache);
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        block_size_usize - omp_block_start
-                    };
-                    // SAFETY: disjoint cache range and symbol-indexed sa writes.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    let cache = unsafe { cache_ptr.as_slice() };
-                    compact_and_place_cached_suffixes(
-                        sa,
-                        cache,
-                        omp_block_start as FastSint,
-                        omp_block_size as FastSint,
-                    );
-                });
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                block_size_usize - omp_block_start
+            };
+            // SAFETY: disjoint cache range and symbol-indexed sa writes.
+            let end = omp_block_start + omp_block_size;
+            unsafe {
+                let cache = cache_ptr.slice_mut(omp_block_start..end);
+                compact_and_place_cached_suffixes(sa_ptr.as_ptr(), cache);
+            }
+        });
     }
 }
 
 /// Internal helper: final bwt scan right to left 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn final_bwt_scan_right_to_left_8u_omp(
+fn final_bwt_scan_right_to_left_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     n: SaSint,
@@ -10601,8 +10529,7 @@ pub fn final_bwt_scan_right_to_left_8u_omp(
 }
 
 /// Internal helper: final bwt aux scan right to left 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn final_bwt_aux_scan_right_to_left_8u_omp(
+fn final_bwt_aux_scan_right_to_left_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     n: SaSint,
@@ -10663,8 +10590,7 @@ pub fn final_bwt_aux_scan_right_to_left_8u_omp(
 }
 
 /// Internal helper: final sorting scan right to left 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn final_sorting_scan_right_to_left_8u_omp(
+fn final_sorting_scan_right_to_left_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     omp_block_start: FastSint,
@@ -10728,8 +10654,7 @@ pub fn final_sorting_scan_right_to_left_8u_omp(
 }
 
 /// Internal helper: final gsa scan right to left 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn final_gsa_scan_right_to_left_8u_omp(
+fn final_gsa_scan_right_to_left_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     omp_block_start: FastSint,
@@ -10787,8 +10712,7 @@ pub fn final_gsa_scan_right_to_left_8u_omp(
 }
 
 /// Internal helper: final sorting scan right to left 32s (OpenMP variant).
-#[doc(hidden)]
-pub fn final_sorting_scan_right_to_left_32s_omp(
+fn final_sorting_scan_right_to_left_32s_omp(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -10828,8 +10752,7 @@ pub fn final_sorting_scan_right_to_left_32s_omp(
 }
 
 /// Internal helper: clear lms suffixes (OpenMP variant).
-#[doc(hidden)]
-pub fn clear_lms_suffixes_omp(
+fn clear_lms_suffixes_omp(
     sa: &mut [SaSint],
     n: SaSint,
     k: SaSint,
@@ -10848,27 +10771,26 @@ pub fn clear_lms_suffixes_omp(
         let bucket_start_ref: &[SaSint] = bucket_start;
         let bucket_end_ref: &[SaSint] = bucket_end;
         for_each_thread(thread_count, |t| {
-                let mut c = t;
-                // SAFETY: each c maps to a disjoint sa[bucket_start[c]..bucket_end[c]]
-                // range; threads iterate c with stride thread_count.
-                let sa = unsafe { sa_ptr.as_slice() };
-                while c < k_usize {
-                    if bucket_end_ref[c] > bucket_start_ref[c] {
-                        let start = usize::try_from(bucket_start_ref[c])
-                            .expect("bucket start must be non-negative");
-                        let end = usize::try_from(bucket_end_ref[c])
-                            .expect("bucket end must be non-negative");
-                        sa[start..end].fill(0);
-                    }
-                    c += thread_count;
+            let mut c = t;
+            // SAFETY: each c maps to a disjoint sa[bucket_start[c]..bucket_end[c]]
+            // range; threads iterate c with stride thread_count.
+
+            while c < k_usize {
+                if bucket_end_ref[c] > bucket_start_ref[c] {
+                    let start = usize::try_from(bucket_start_ref[c])
+                        .expect("bucket start must be non-negative");
+                    let end = usize::try_from(bucket_end_ref[c])
+                        .expect("bucket end must be non-negative");
+                    unsafe { sa_ptr.slice_mut(start..end) }.fill(0);
                 }
-            });
+                c += thread_count;
+            }
+        });
     }
 }
 
 /// Internal helper: induce final order 8u (OpenMP variant).
-#[doc(hidden)]
-pub fn induce_final_order_8u_omp(
+fn induce_final_order_8u_omp(
     t: &[u8],
     sa: &mut [SaSint],
     n: SaSint,
@@ -11002,8 +10924,7 @@ pub fn induce_final_order_8u_omp(
 }
 
 /// Internal helper: induce final order 32s 6k.
-#[doc(hidden)]
-pub fn induce_final_order_32s_6k(
+fn induce_final_order_32s_6k(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -11020,8 +10941,7 @@ pub fn induce_final_order_32s_6k(
 }
 
 /// Internal helper: induce final order 32s 4k.
-#[doc(hidden)]
-pub fn induce_final_order_32s_4k(
+fn induce_final_order_32s_4k(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -11038,8 +10958,7 @@ pub fn induce_final_order_32s_4k(
 }
 
 /// Internal helper: induce final order 32s 2k.
-#[doc(hidden)]
-pub fn induce_final_order_32s_2k(
+fn induce_final_order_32s_2k(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -11055,8 +10974,7 @@ pub fn induce_final_order_32s_2k(
 }
 
 /// Internal helper: induce final order 32s 1k.
-#[doc(hidden)]
-pub fn induce_final_order_32s_1k(
+fn induce_final_order_32s_1k(
     t: &[SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -11075,10 +10993,11 @@ pub fn induce_final_order_32s_1k(
 }
 
 /// Internal helper: renumber unique and nonunique lms suffixes 32s.
-#[doc(hidden)]
-pub fn renumber_unique_and_nonunique_lms_suffixes_32s(
-    t: &mut [SaSint],
-    sa: &mut [SaSint],
+// SAFETY requirement: the caller owns the worker's output slots, and
+// any inputs outside those slots have no concurrent writer.
+unsafe fn renumber_unique_and_nonunique_lms_suffixes_32s(
+    t: &SyncMutPtr<'_, SaSint>,
+    sa: &SyncMutPtr<'_, SaSint>,
     m: SaSint,
     mut f: SaSint,
     omp_block_start: FastSint,
@@ -11090,72 +11009,72 @@ pub fn renumber_unique_and_nonunique_lms_suffixes_32s(
 
     let prefetch_distance = 64 as SaSint;
     let m_usize = usize::try_from(m).expect("m must be non-negative");
-    let (sa_head, sam) = sa.split_at_mut(m_usize);
     let mut i = omp_block_start as SaSint;
     let mut j = omp_block_start as SaSint + omp_block_size as SaSint - 2 * prefetch_distance - 3;
 
-    let sa_head_ptr = sa_head.as_ptr();
-    let sam_ptr = sam.as_ptr();
+    let sa_head_ptr = sa.as_ptr();
+    let sam_ptr = sa.as_ptr().wrapping_add(m_usize);
     while i < j {
         libsais_prefetchr(sa_head_ptr.wrapping_offset((i + 3 * prefetch_distance) as isize));
         for lookahead in 0..4 {
-            let v = sa_head[(i + 2 * prefetch_distance + lookahead) as usize] as SaUint >> 1;
+            let v =
+                unsafe { sa.read((i + 2 * prefetch_distance + lookahead) as usize) } as SaUint >> 1;
             libsais_prefetchw(sam_ptr.wrapping_add(v as usize));
         }
-        let p0 = sa_head[i as usize] as SaUint;
+        let p0 = unsafe { sa.read(i as usize) } as SaUint;
         let p0_half = (p0 >> 1) as usize;
-        let mut s0 = sam[p0_half];
+        let mut s0 = unsafe { sa.read(m_usize + p0_half) };
         if s0 < 0 {
-            t[p0 as usize] |= SAINT_MIN;
+            unsafe { t.write(p0 as usize, t.read(p0 as usize) | SAINT_MIN) };
             f += 1;
             s0 = i + SAINT_MIN + f;
         }
-        sam[p0_half] = s0 - f;
+        unsafe { sa.write(m_usize + p0_half, s0 - f) };
 
-        let p1 = sa_head[(i + 1) as usize] as SaUint;
+        let p1 = unsafe { sa.read((i + 1) as usize) } as SaUint;
         let p1_half = (p1 >> 1) as usize;
-        let mut s1 = sam[p1_half];
+        let mut s1 = unsafe { sa.read(m_usize + p1_half) };
         if s1 < 0 {
-            t[p1 as usize] |= SAINT_MIN;
+            unsafe { t.write(p1 as usize, t.read(p1 as usize) | SAINT_MIN) };
             f += 1;
             s1 = i + 1 + SAINT_MIN + f;
         }
-        sam[p1_half] = s1 - f;
+        unsafe { sa.write(m_usize + p1_half, s1 - f) };
 
-        let p2 = sa_head[(i + 2) as usize] as SaUint;
+        let p2 = unsafe { sa.read((i + 2) as usize) } as SaUint;
         let p2_half = (p2 >> 1) as usize;
-        let mut s2 = sam[p2_half];
+        let mut s2 = unsafe { sa.read(m_usize + p2_half) };
         if s2 < 0 {
-            t[p2 as usize] |= SAINT_MIN;
+            unsafe { t.write(p2 as usize, t.read(p2 as usize) | SAINT_MIN) };
             f += 1;
             s2 = i + 2 + SAINT_MIN + f;
         }
-        sam[p2_half] = s2 - f;
+        unsafe { sa.write(m_usize + p2_half, s2 - f) };
 
-        let p3 = sa_head[(i + 3) as usize] as SaUint;
+        let p3 = unsafe { sa.read((i + 3) as usize) } as SaUint;
         let p3_half = (p3 >> 1) as usize;
-        let mut s3 = sam[p3_half];
+        let mut s3 = unsafe { sa.read(m_usize + p3_half) };
         if s3 < 0 {
-            t[p3 as usize] |= SAINT_MIN;
+            unsafe { t.write(p3 as usize, t.read(p3 as usize) | SAINT_MIN) };
             f += 1;
             s3 = i + 3 + SAINT_MIN + f;
         }
-        sam[p3_half] = s3 - f;
+        unsafe { sa.write(m_usize + p3_half, s3 - f) };
 
         i += 4;
     }
 
     j += 2 * prefetch_distance + 3;
     while i < j {
-        let p = sa_head[i as usize] as SaUint;
+        let p = unsafe { sa.read(i as usize) } as SaUint;
         let p_half = (p >> 1) as usize;
-        let mut s = sam[p_half];
+        let mut s = unsafe { sa.read(m_usize + p_half) };
         if s < 0 {
-            t[p as usize] |= SAINT_MIN;
+            unsafe { t.write(p as usize, t.read(p as usize) | SAINT_MIN) };
             f += 1;
             s = i + SAINT_MIN + f;
         }
-        sam[p_half] = s - f;
+        unsafe { sa.write(m_usize + p_half, s - f) };
         i += 1;
     }
 
@@ -11163,9 +11082,10 @@ pub fn renumber_unique_and_nonunique_lms_suffixes_32s(
 }
 
 /// Internal helper: compact unique and nonunique lms suffixes 32s.
-#[doc(hidden)]
-pub fn compact_unique_and_nonunique_lms_suffixes_32s(
-    sa: &mut [SaSint],
+// SAFETY requirement: the caller owns the worker's output slots, and
+// any inputs outside those slots have no concurrent writer.
+unsafe fn compact_unique_and_nonunique_lms_suffixes_32s(
+    sa: &SyncMutPtr<'_, SaSint>,
     m: SaSint,
     pl: &mut FastSint,
     pr: &mut FastSint,
@@ -11180,16 +11100,17 @@ pub fn compact_unique_and_nonunique_lms_suffixes_32s(
     let start = usize::try_from(omp_block_start).expect("omp_block_start must be non-negative");
     let size = usize::try_from(omp_block_size).expect("omp_block_size must be non-negative");
 
-    let source: Vec<SaSint> = sa[m_usize + start..m_usize + start + size].to_vec();
+    let source_start = m_usize + start;
+    let source = unsafe { sa.slice_mut(source_start..source_start + size) }.to_vec();
     let mut l = usize::try_from(*pl - 1).expect("left position must be positive");
     let mut r = usize::try_from(*pr - 1).expect("right position must be positive");
 
     for &p in source.iter().rev() {
         let pu = p as SaUint;
-        sa[l] = (pu & SAINT_MAX as SaUint) as SaSint;
+        unsafe { sa.write(l, (pu & SAINT_MAX as SaUint) as SaSint) };
         l = l.saturating_sub(usize::from((pu as SaSint) < 0));
 
-        sa[r] = pu.wrapping_sub(1) as SaSint;
+        unsafe { sa.write(r, pu.wrapping_sub(1) as SaSint) };
         r = r.saturating_sub(usize::from((pu as SaSint) > 0));
     }
 
@@ -11198,8 +11119,7 @@ pub fn compact_unique_and_nonunique_lms_suffixes_32s(
 }
 
 /// Internal helper: count unique suffixes.
-#[doc(hidden)]
-pub fn count_unique_suffixes(
+fn count_unique_suffixes(
     sa: &[SaSint],
     m: SaSint,
     omp_block_start: FastSint,
@@ -11247,8 +11167,7 @@ pub fn count_unique_suffixes(
 }
 
 /// Internal helper: renumber unique and nonunique lms suffixes 32s (OpenMP variant).
-#[doc(hidden)]
-pub fn renumber_unique_and_nonunique_lms_suffixes_32s_omp(
+fn renumber_unique_and_nonunique_lms_suffixes_32s_omp(
     t: &mut [SaSint],
     sa: &mut [SaSint],
     m: SaSint,
@@ -11256,7 +11175,16 @@ pub fn renumber_unique_and_nonunique_lms_suffixes_32s_omp(
     thread_state: &mut [ThreadState],
 ) -> SaSint {
     let f = if threads == 1 || m < 65_536 {
-        renumber_unique_and_nonunique_lms_suffixes_32s(t, sa, m, 0, 0, m as FastSint)
+        unsafe {
+            renumber_unique_and_nonunique_lms_suffixes_32s(
+                &SyncMutPtr::new(t),
+                &SyncMutPtr::new(sa),
+                m,
+                0,
+                0,
+                m as FastSint,
+            )
+        }
     } else {
         let threads_usize = usize::try_from(threads)
             .expect("threads must be non-negative")
@@ -11299,30 +11227,32 @@ pub fn renumber_unique_and_nonunique_lms_suffixes_32s_omp(
             let t_ptr = SyncMutPtr::new(t);
             let counts_ref: &[FastSint] = &counts;
             for_each_thread(omp_num_threads, |omp_thread_num| {
-                        let omp_block_start = omp_thread_num * omp_block_stride;
-                        let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                            omp_block_stride
-                        } else {
-                            m_usize - omp_block_start
-                        };
+                let omp_block_start = omp_thread_num * omp_block_stride;
+                let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                    omp_block_stride
+                } else {
+                    m_usize - omp_block_start
+                };
 
-                        let mut count: FastSint = 0;
-                        for tt in 0..omp_thread_num {
-                            count += counts_ref[tt];
-                        }
+                let mut count: FastSint = 0;
+                for tt in 0..omp_thread_num {
+                    count += counts_ref[tt];
+                }
 
-                        // SAFETY: per-thread disjoint sa and t blocks (block_start..+block_size).
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        let t = unsafe { t_ptr.as_slice() };
-                        renumber_unique_and_nonunique_lms_suffixes_32s(
-                            t,
-                            sa,
-                            m,
-                            count as SaSint,
-                            omp_block_start as FastSint,
-                            omp_block_size as FastSint,
-                        );
-                    });
+                // SAFETY: per-thread disjoint sa and t blocks (block_start..+block_size).
+                let sa = &sa_ptr;
+                let t = &t_ptr;
+                unsafe {
+                    renumber_unique_and_nonunique_lms_suffixes_32s(
+                        t,
+                        sa,
+                        m,
+                        count as SaSint,
+                        omp_block_start as FastSint,
+                        omp_block_size as FastSint,
+                    )
+                };
+            });
         }
         f
     };
@@ -11331,8 +11261,7 @@ pub fn renumber_unique_and_nonunique_lms_suffixes_32s_omp(
 }
 
 /// Internal helper: compact unique and nonunique lms suffixes 32s (OpenMP variant).
-#[doc(hidden)]
-pub fn compact_unique_and_nonunique_lms_suffixes_32s_omp(
+fn compact_unique_and_nonunique_lms_suffixes_32s_omp(
     sa: &mut [SaSint],
     n: SaSint,
     m: SaSint,
@@ -11345,7 +11274,16 @@ pub fn compact_unique_and_nonunique_lms_suffixes_32s_omp(
     if threads == 1 || n < 131_072 || m >= fs {
         let mut l = m as FastSint;
         let mut r = n as FastSint + fs as FastSint;
-        compact_unique_and_nonunique_lms_suffixes_32s(sa, m, &mut l, &mut r, 0, half_n);
+        unsafe {
+            compact_unique_and_nonunique_lms_suffixes_32s(
+                &SyncMutPtr::new(sa),
+                m,
+                &mut l,
+                &mut r,
+                0,
+                half_n,
+            )
+        };
     } else {
         let threads_usize = usize::try_from(threads)
             .expect("threads must be non-negative")
@@ -11377,15 +11315,17 @@ pub fn compact_unique_and_nonunique_lms_suffixes_32s_omp(
                             + omp_block_size as FastSint;
 
                         // SAFETY: per-thread disjoint sa block.
-                        let sa = unsafe { sa_ptr.as_slice() };
-                        compact_unique_and_nonunique_lms_suffixes_32s(
-                            sa,
-                            m,
-                            &mut position,
-                            &mut count,
-                            omp_block_start as FastSint,
-                            omp_block_size as FastSint,
-                        );
+                        let sa = &sa_ptr;
+                        unsafe {
+                            compact_unique_and_nonunique_lms_suffixes_32s(
+                                sa,
+                                m,
+                                &mut position,
+                                &mut count,
+                                omp_block_start as FastSint,
+                                omp_block_size as FastSint,
+                            )
+                        };
                         state.position = position;
                         state.count = count;
                     });
@@ -11437,8 +11377,7 @@ pub fn compact_unique_and_nonunique_lms_suffixes_32s_omp(
 }
 
 /// Internal helper: compact lms suffixes 32s (OpenMP variant).
-#[doc(hidden)]
-pub fn compact_lms_suffixes_32s_omp(
+fn compact_lms_suffixes_32s_omp(
     t: &mut [SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -11453,10 +11392,11 @@ pub fn compact_lms_suffixes_32s_omp(
 }
 
 /// Internal helper: merge unique lms suffixes 32s.
-#[doc(hidden)]
-pub fn merge_unique_lms_suffixes_32s(
-    t: &mut [SaSint],
-    sa: &mut [SaSint],
+// SAFETY requirement: the caller owns the worker's output slots, and
+// any inputs outside those slots have no concurrent writer.
+unsafe fn merge_unique_lms_suffixes_32s(
+    t: &SyncMutPtr<'_, SaSint>,
+    sa: &SyncMutPtr<'_, SaSint>,
     n: SaSint,
     m: SaSint,
     l: FastSint,
@@ -11470,7 +11410,7 @@ pub fn merge_unique_lms_suffixes_32s(
     let n_usize = usize::try_from(n).expect("n must be non-negative");
     let m_usize = usize::try_from(m).expect("m must be non-negative");
     let mut src_index = n_usize - m_usize - 1 + usize::try_from(l).expect("l must be non-negative");
-    let mut tmp = sa[src_index] as FastSint;
+    let mut tmp = unsafe { sa.read(src_index) } as FastSint;
     src_index += 1;
 
     let mut i = usize::try_from(omp_block_start).expect("omp_block_start must be non-negative");
@@ -11481,39 +11421,59 @@ pub fn merge_unique_lms_suffixes_32s(
     let t_ptr = t.as_ptr();
     while i < j {
         libsais_prefetchr(t_ptr.wrapping_add(i + prefetch_distance));
-        let c0 = t[i];
+        let c0 = unsafe { t.read(i) };
         if c0 < 0 {
-            t[i] = c0 & SAINT_MAX;
-            sa[usize::try_from(tmp).expect("target slot must be non-negative")] = i as SaSint;
+            unsafe { t.write(i, c0 & SAINT_MAX) };
+            unsafe {
+                sa.write(
+                    usize::try_from(tmp).expect("target slot must be non-negative"),
+                    i as SaSint,
+                )
+            };
             i += 1;
-            tmp = sa[src_index] as FastSint;
+            tmp = unsafe { sa.read(src_index) } as FastSint;
             src_index += 1;
         }
 
-        let c1 = t[i + 1];
+        let c1 = unsafe { t.read(i + 1) };
         if c1 < 0 {
-            t[i + 1] = c1 & SAINT_MAX;
-            sa[usize::try_from(tmp).expect("target slot must be non-negative")] = i as SaSint + 1;
+            unsafe { t.write(i + 1, c1 & SAINT_MAX) };
+            unsafe {
+                sa.write(
+                    usize::try_from(tmp).expect("target slot must be non-negative"),
+                    i as SaSint + 1,
+                )
+            };
             i += 1;
-            tmp = sa[src_index] as FastSint;
+            tmp = unsafe { sa.read(src_index) } as FastSint;
             src_index += 1;
         }
 
-        let c2 = t[i + 2];
+        let c2 = unsafe { t.read(i + 2) };
         if c2 < 0 {
-            t[i + 2] = c2 & SAINT_MAX;
-            sa[usize::try_from(tmp).expect("target slot must be non-negative")] = i as SaSint + 2;
+            unsafe { t.write(i + 2, c2 & SAINT_MAX) };
+            unsafe {
+                sa.write(
+                    usize::try_from(tmp).expect("target slot must be non-negative"),
+                    i as SaSint + 2,
+                )
+            };
             i += 1;
-            tmp = sa[src_index] as FastSint;
+            tmp = unsafe { sa.read(src_index) } as FastSint;
             src_index += 1;
         }
 
-        let c3 = t[i + 3];
+        let c3 = unsafe { t.read(i + 3) };
         if c3 < 0 {
-            t[i + 3] = c3 & SAINT_MAX;
-            sa[usize::try_from(tmp).expect("target slot must be non-negative")] = i as SaSint + 3;
+            unsafe { t.write(i + 3, c3 & SAINT_MAX) };
+            unsafe {
+                sa.write(
+                    usize::try_from(tmp).expect("target slot must be non-negative"),
+                    i as SaSint + 3,
+                )
+            };
             i += 1;
-            tmp = sa[src_index] as FastSint;
+            tmp = unsafe { sa.read(src_index) } as FastSint;
             src_index += 1;
         }
 
@@ -11521,12 +11481,17 @@ pub fn merge_unique_lms_suffixes_32s(
     }
 
     while i < block_end {
-        let c = t[i];
+        let c = unsafe { t.read(i) };
         if c < 0 {
-            t[i] = c & SAINT_MAX;
-            sa[usize::try_from(tmp).expect("target slot must be non-negative")] = i as SaSint;
+            unsafe { t.write(i, c & SAINT_MAX) };
+            unsafe {
+                sa.write(
+                    usize::try_from(tmp).expect("target slot must be non-negative"),
+                    i as SaSint,
+                )
+            };
             i += 1;
-            tmp = sa[src_index] as FastSint;
+            tmp = unsafe { sa.read(src_index) } as FastSint;
             src_index += 1;
         }
         i += 1;
@@ -11534,9 +11499,10 @@ pub fn merge_unique_lms_suffixes_32s(
 }
 
 /// Internal helper: merge nonunique lms suffixes 32s.
-#[doc(hidden)]
-pub fn merge_nonunique_lms_suffixes_32s(
-    sa: &mut [SaSint],
+// SAFETY requirement: the caller owns the worker's output slots, and
+// any inputs outside those slots have no concurrent writer.
+unsafe fn merge_nonunique_lms_suffixes_32s(
+    sa: &SyncMutPtr<'_, SaSint>,
     n: SaSint,
     m: SaSint,
     l: FastSint,
@@ -11550,7 +11516,7 @@ pub fn merge_nonunique_lms_suffixes_32s(
     let n_usize = usize::try_from(n).expect("n must be non-negative");
     let m_usize = usize::try_from(m).expect("m must be non-negative");
     let mut src_index = n_usize - m_usize - 1 + usize::try_from(l).expect("l must be non-negative");
-    let mut tmp = sa[src_index];
+    let mut tmp = unsafe { sa.read(src_index) };
     src_index += 1;
 
     let mut i = usize::try_from(omp_block_start).expect("omp_block_start must be non-negative");
@@ -11561,33 +11527,33 @@ pub fn merge_nonunique_lms_suffixes_32s(
     let sa_ptr_ro = sa.as_ptr();
     while i < j {
         libsais_prefetchr(sa_ptr_ro.wrapping_add(i + prefetch_distance));
-        if sa[i] == 0 {
-            sa[i] = tmp;
-            tmp = sa[src_index];
+        if unsafe { sa.read(i) } == 0 {
+            unsafe { sa.write(i, tmp) };
+            tmp = unsafe { sa.read(src_index) };
             src_index += 1;
         }
-        if sa[i + 1] == 0 {
-            sa[i + 1] = tmp;
-            tmp = sa[src_index];
+        if unsafe { sa.read(i + 1) } == 0 {
+            unsafe { sa.write(i + 1, tmp) };
+            tmp = unsafe { sa.read(src_index) };
             src_index += 1;
         }
-        if sa[i + 2] == 0 {
-            sa[i + 2] = tmp;
-            tmp = sa[src_index];
+        if unsafe { sa.read(i + 2) } == 0 {
+            unsafe { sa.write(i + 2, tmp) };
+            tmp = unsafe { sa.read(src_index) };
             src_index += 1;
         }
-        if sa[i + 3] == 0 {
-            sa[i + 3] = tmp;
-            tmp = sa[src_index];
+        if unsafe { sa.read(i + 3) } == 0 {
+            unsafe { sa.write(i + 3, tmp) };
+            tmp = unsafe { sa.read(src_index) };
             src_index += 1;
         }
         i += 4;
     }
 
     while i < block_end {
-        if sa[i] == 0 {
-            sa[i] = tmp;
-            tmp = sa[src_index];
+        if unsafe { sa.read(i) } == 0 {
+            unsafe { sa.write(i, tmp) };
+            tmp = unsafe { sa.read(src_index) };
             src_index += 1;
         }
         i += 1;
@@ -11595,8 +11561,7 @@ pub fn merge_nonunique_lms_suffixes_32s(
 }
 
 /// Internal helper: merge unique lms suffixes 32s (OpenMP variant).
-#[doc(hidden)]
-pub fn merge_unique_lms_suffixes_32s_omp(
+fn merge_unique_lms_suffixes_32s_omp(
     t: &mut [SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -11605,7 +11570,17 @@ pub fn merge_unique_lms_suffixes_32s_omp(
     thread_state: &mut [ThreadState],
 ) {
     if threads == 1 || n < 65_536 {
-        merge_unique_lms_suffixes_32s(t, sa, n, m, 0, 0, n as FastSint);
+        unsafe {
+            merge_unique_lms_suffixes_32s(
+                &SyncMutPtr::new(t),
+                &SyncMutPtr::new(sa),
+                n,
+                m,
+                0,
+                0,
+                n as FastSint,
+            )
+        };
         return;
     }
 
@@ -11648,37 +11623,38 @@ pub fn merge_unique_lms_suffixes_32s_omp(
         let t_ptr = SyncMutPtr::new(t);
         let counts_ref: &[FastSint] = &counts;
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        n_usize - omp_block_start
-                    };
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                n_usize - omp_block_start
+            };
 
-                    let mut count: FastSint = 0;
-                    for tt in 0..omp_thread_num {
-                        count += counts_ref[tt];
-                    }
+            let mut count: FastSint = 0;
+            for tt in 0..omp_thread_num {
+                count += counts_ref[tt];
+            }
 
-                    // SAFETY: per-thread disjoint block in both t (write) and sa.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    let t = unsafe { t_ptr.as_slice() };
-                    merge_unique_lms_suffixes_32s(
-                        t,
-                        sa,
-                        n,
-                        m,
-                        count,
-                        omp_block_start as FastSint,
-                        omp_block_size as FastSint,
-                    );
-                });
+            // SAFETY: per-thread disjoint block in both t (write) and sa.
+            let sa = &sa_ptr;
+            let t = &t_ptr;
+            unsafe {
+                merge_unique_lms_suffixes_32s(
+                    t,
+                    sa,
+                    n,
+                    m,
+                    count,
+                    omp_block_start as FastSint,
+                    omp_block_size as FastSint,
+                )
+            };
+        });
     }
 }
 
 /// Internal helper: merge nonunique lms suffixes 32s (OpenMP variant).
-#[doc(hidden)]
-pub fn merge_nonunique_lms_suffixes_32s_omp(
+fn merge_nonunique_lms_suffixes_32s_omp(
     sa: &mut [SaSint],
     n: SaSint,
     m: SaSint,
@@ -11687,7 +11663,16 @@ pub fn merge_nonunique_lms_suffixes_32s_omp(
     thread_state: &mut [ThreadState],
 ) {
     if threads == 1 || m < 65_536 {
-        merge_nonunique_lms_suffixes_32s(sa, n, m, f as FastSint, 0, m as FastSint);
+        unsafe {
+            merge_nonunique_lms_suffixes_32s(
+                &SyncMutPtr::new(sa),
+                n,
+                m,
+                f as FastSint,
+                0,
+                m as FastSint,
+            )
+        };
         return;
     }
 
@@ -11729,35 +11714,36 @@ pub fn merge_nonunique_lms_suffixes_32s_omp(
         let sa_ptr = SyncMutPtr::new(sa);
         let counts_ref: &[FastSint] = &counts;
         for_each_thread(omp_num_threads, |omp_thread_num| {
-                    let omp_block_start = omp_thread_num * omp_block_stride;
-                    let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                        omp_block_stride
-                    } else {
-                        m_usize - omp_block_start
-                    };
+            let omp_block_start = omp_thread_num * omp_block_stride;
+            let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
+                omp_block_stride
+            } else {
+                m_usize - omp_block_start
+            };
 
-                    let mut count: FastSint = f as FastSint;
-                    for tt in 0..omp_thread_num {
-                        count += counts_ref[tt];
-                    }
+            let mut count: FastSint = f as FastSint;
+            for tt in 0..omp_thread_num {
+                count += counts_ref[tt];
+            }
 
-                    // SAFETY: per-thread disjoint sa block.
-                    let sa = unsafe { sa_ptr.as_slice() };
-                    merge_nonunique_lms_suffixes_32s(
-                        sa,
-                        n,
-                        m,
-                        count,
-                        omp_block_start as FastSint,
-                        omp_block_size as FastSint,
-                    );
-                });
+            // SAFETY: per-thread disjoint sa block.
+            let sa = &sa_ptr;
+            unsafe {
+                merge_nonunique_lms_suffixes_32s(
+                    sa,
+                    n,
+                    m,
+                    count,
+                    omp_block_start as FastSint,
+                    omp_block_size as FastSint,
+                )
+            };
+        });
     }
 }
 
 /// Internal helper: merge compacted lms suffixes 32s (OpenMP variant).
-#[doc(hidden)]
-pub fn merge_compacted_lms_suffixes_32s_omp(
+fn merge_compacted_lms_suffixes_32s_omp(
     t: &mut [SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -11770,15 +11756,25 @@ pub fn merge_compacted_lms_suffixes_32s_omp(
     merge_nonunique_lms_suffixes_32s_omp(sa, n, m, f, threads, thread_state);
 }
 
+// Copy the unique LMS suffixes before borrowing the workspace prefix and
+// buckets separately. The source may occupy storage reused by the buckets.
+pub(crate) fn move_unique_lms_suffixes<T: Copy>(
+    sa: &mut [T], n: impl Into<i64>, m: impl Into<i64>, fs: impl Into<i64>, f: impl Into<i64>,
+) {
+    let (n, m, fs, f) = (n.into(), m.into(), fs.into(), f.into());
+    if f > 0 {
+        let start = (n + fs - m) as usize;
+        sa.copy_within(start..start + f as usize, (n - m - 1) as usize);
+    }
+}
+
 /// Internal helper: reconstruct compacted lms suffixes 32s 2k (OpenMP variant).
-#[doc(hidden)]
-pub fn reconstruct_compacted_lms_suffixes_32s_2k_omp(
+fn reconstruct_compacted_lms_suffixes_32s_2k_omp(
     t: &mut [SaSint],
     sa: &mut [SaSint],
     n: SaSint,
     k: SaSint,
     m: SaSint,
-    fs: SaSint,
     f: SaSint,
     buckets: &mut [SaSint],
     local_buckets: SaSint,
@@ -11786,11 +11782,6 @@ pub fn reconstruct_compacted_lms_suffixes_32s_2k_omp(
     thread_state: &mut [ThreadState],
 ) {
     if f > 0 {
-        let dst = usize::try_from(n - m - 1).expect("destination must be non-negative");
-        let src = usize::try_from(n + fs - m).expect("source must be non-negative");
-        let len = usize::try_from(f).expect("length must be non-negative");
-        sa.copy_within(src..src + len, dst);
-
         let _ = count_and_gather_compacted_lms_suffixes_32s_2k_omp(
             t,
             sa,
@@ -11817,8 +11808,7 @@ pub fn reconstruct_compacted_lms_suffixes_32s_2k_omp(
 }
 
 /// Internal helper: reconstruct compacted lms suffixes 32s 1k (OpenMP variant).
-#[doc(hidden)]
-pub fn reconstruct_compacted_lms_suffixes_32s_1k_omp(
+fn reconstruct_compacted_lms_suffixes_32s_1k_omp(
     t: &mut [SaSint],
     sa: &mut [SaSint],
     n: SaSint,
@@ -11891,14 +11881,15 @@ fn libsais_main_32s_recursion(
         let need = 6 * k_usize;
         let use_local_buffer = local_buffer_size > fs;
         let mut bucket_free_space = SaSint::from(use_local_buffer);
-        let buckets_ptr = if use_local_buffer {
-            local_buffer_ptr
+        // An in-array bucket allocation leaves the prefix up to its start
+        // available as SA workspace during phases that use the buckets.
+        let (buckets_ptr, sa_prefix_len) = if use_local_buffer {
+            (local_buffer_ptr, total_len)
         } else {
             unsafe {
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
                 let start =
                     if fs_usize >= need + alignment && ((fs_usize - alignment) / k_usize) >= 6 {
-                        let byte_ptr = sa[total_len - need - alignment..].as_mut_ptr() as usize;
+                        let byte_ptr = sa_ptr.add(total_len - need - alignment) as usize;
                         let aligned = align_up(byte_ptr, alignment * mem::size_of::<SaSint>());
                         (aligned - sa_ptr as usize) / mem::size_of::<SaSint>()
                     } else {
@@ -11906,13 +11897,13 @@ fn libsais_main_32s_recursion(
                     };
                 bucket_free_space =
                     SaSint::try_from(start - n_usize).expect("bucket free space must fit SaSint");
-                sa[start..].as_mut_ptr()
+                (sa_ptr.add(start), start)
             }
         };
 
         let m = unsafe {
             let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
             count_and_gather_lms_suffixes_32s_4k_omp(
                 t,
@@ -11948,7 +11939,7 @@ fn libsais_main_32s_recursion(
 
             unsafe {
                 let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                 let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
                 let (_, induction_bucket) = buckets.split_at_mut(4 * k_usize);
                 radix_sort_lms_suffixes_32s_6k_omp(
@@ -12017,12 +12008,9 @@ fn libsais_main_32s_recursion(
                 let recursive_n = m - f;
                 let recursive_fs = fs + n - 2 * m + f;
                 if libsais_main_32s_recursion(
-                    unsafe {
-                        std::slice::from_raw_parts_mut(sa_ptr, total_len)[new_t_start..]
-                            .as_mut_ptr()
-                    },
+                    unsafe { sa_ptr.add(new_t_start) },
                     sa_ptr,
-                    sa_capacity,
+                    new_t_start,
                     recursive_n,
                     names - f,
                     recursive_fs,
@@ -12036,7 +12024,14 @@ fn libsais_main_32s_recursion(
 
                 unsafe {
                     let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-                    let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                    crate::move_unique_lms_suffixes(
+                        std::slice::from_raw_parts_mut(sa_ptr, total_len),
+                        n,
+                        m,
+                        fs,
+                        f,
+                    );
+                    let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                     let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
                     reconstruct_compacted_lms_suffixes_32s_2k_omp(
                         t,
@@ -12044,7 +12039,6 @@ fn libsais_main_32s_recursion(
                         n,
                         k,
                         m,
-                        fs,
                         f,
                         buckets,
                         SaSint::from(use_local_buffer),
@@ -12063,7 +12057,7 @@ fn libsais_main_32s_recursion(
             unsafe {
                 let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
                 initialize_buckets_start_and_end_32s_4k(k, buckets);
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                 place_lms_suffixes_histogram_32s_4k(sa, n, k, m, buckets);
                 let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
                 induce_final_order_32s_4k(t, sa, n, k, buckets, threads, thread_state);
@@ -12077,7 +12071,7 @@ fn libsais_main_32s_recursion(
             unsafe {
                 let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
                 initialize_buckets_start_and_end_32s_6k(k, buckets);
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                 place_lms_suffixes_histogram_32s_6k(sa, n, k, m, buckets);
                 let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
                 induce_final_order_32s_6k(t, sa, n, k, buckets, threads, thread_state);
@@ -12095,14 +12089,15 @@ fn libsais_main_32s_recursion(
         let need = 4 * k_usize;
         let use_local_buffer = local_buffer_size > fs;
         let mut bucket_free_space = SaSint::from(use_local_buffer);
-        let buckets_ptr = if use_local_buffer {
-            local_buffer_ptr
+        // An in-array bucket allocation leaves the prefix up to its start
+        // available as SA workspace during phases that use the buckets.
+        let (buckets_ptr, sa_prefix_len) = if use_local_buffer {
+            (local_buffer_ptr, total_len)
         } else {
             unsafe {
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
                 let start =
                     if fs_usize >= need + alignment && ((fs_usize - alignment) / k_usize) >= 4 {
-                        let byte_ptr = sa[total_len - need - alignment..].as_mut_ptr() as usize;
+                        let byte_ptr = sa_ptr.add(total_len - need - alignment) as usize;
                         let aligned = align_up(byte_ptr, alignment * mem::size_of::<SaSint>());
                         (aligned - sa_ptr as usize) / mem::size_of::<SaSint>()
                     } else {
@@ -12110,13 +12105,13 @@ fn libsais_main_32s_recursion(
                     };
                 bucket_free_space =
                     SaSint::try_from(start - n_usize).expect("bucket free space must fit SaSint");
-                sa[start..].as_mut_ptr()
+                (sa_ptr.add(start), start)
             }
         };
 
         let m = unsafe {
             let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
             count_and_gather_lms_suffixes_32s_2k_omp(
                 t,
@@ -12170,12 +12165,9 @@ fn libsais_main_32s_recursion(
                 let new_t_start =
                     total_len - usize::try_from(m - f).expect("m - f must be non-negative");
                 if libsais_main_32s_recursion(
-                    unsafe {
-                        std::slice::from_raw_parts_mut(sa_ptr, total_len)[new_t_start..]
-                            .as_mut_ptr()
-                    },
+                    unsafe { sa_ptr.add(new_t_start) },
                     sa_ptr,
-                    sa_capacity,
+                    new_t_start,
                     m - f,
                     names - f,
                     fs + n - 2 * m + f,
@@ -12189,7 +12181,14 @@ fn libsais_main_32s_recursion(
 
                 unsafe {
                     let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-                    let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                    crate::move_unique_lms_suffixes(
+                        std::slice::from_raw_parts_mut(sa_ptr, total_len),
+                        n,
+                        m,
+                        fs,
+                        f,
+                    );
+                    let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                     let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
                     reconstruct_compacted_lms_suffixes_32s_2k_omp(
                         t,
@@ -12197,7 +12196,6 @@ fn libsais_main_32s_recursion(
                         n,
                         k,
                         m,
-                        fs,
                         f,
                         buckets,
                         SaSint::from(use_local_buffer),
@@ -12222,7 +12220,7 @@ fn libsais_main_32s_recursion(
         unsafe {
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
             initialize_buckets_start_and_end_32s_4k(k, buckets);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             place_lms_suffixes_histogram_32s_4k(sa, n, k, m, buckets);
             let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
             induce_final_order_32s_4k(t, sa, n, k, buckets, threads, thread_state);
@@ -12239,14 +12237,15 @@ fn libsais_main_32s_recursion(
         let need = 2 * k_usize;
         let use_local_buffer = local_buffer_size > fs;
         let mut bucket_free_space = SaSint::from(use_local_buffer);
-        let buckets_ptr = if use_local_buffer {
-            local_buffer_ptr
+        // An in-array bucket allocation leaves the prefix up to its start
+        // available as SA workspace during phases that use the buckets.
+        let (buckets_ptr, sa_prefix_len) = if use_local_buffer {
+            (local_buffer_ptr, total_len)
         } else {
             unsafe {
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
                 let start =
                     if fs_usize >= need + alignment && ((fs_usize - alignment) / k_usize) >= 2 {
-                        let byte_ptr = sa[total_len - need - alignment..].as_mut_ptr() as usize;
+                        let byte_ptr = sa_ptr.add(total_len - need - alignment) as usize;
                         let aligned = align_up(byte_ptr, alignment * mem::size_of::<SaSint>());
                         (aligned - sa_ptr as usize) / mem::size_of::<SaSint>()
                     } else {
@@ -12254,13 +12253,13 @@ fn libsais_main_32s_recursion(
                     };
                 bucket_free_space =
                     SaSint::try_from(start - n_usize).expect("bucket free space must fit SaSint");
-                sa[start..].as_mut_ptr()
+                (sa_ptr.add(start), start)
             }
         };
 
         let m = unsafe {
             let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
             count_and_gather_lms_suffixes_32s_2k_omp(
                 t,
@@ -12321,12 +12320,9 @@ fn libsais_main_32s_recursion(
                 let new_t_start =
                     total_len - usize::try_from(m - f).expect("m - f must be non-negative");
                 if libsais_main_32s_recursion(
-                    unsafe {
-                        std::slice::from_raw_parts_mut(sa_ptr, total_len)[new_t_start..]
-                            .as_mut_ptr()
-                    },
+                    unsafe { sa_ptr.add(new_t_start) },
                     sa_ptr,
-                    sa_capacity,
+                    new_t_start,
                     m - f,
                     names - f,
                     fs + n - 2 * m + f,
@@ -12340,7 +12336,14 @@ fn libsais_main_32s_recursion(
 
                 unsafe {
                     let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-                    let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                    crate::move_unique_lms_suffixes(
+                        std::slice::from_raw_parts_mut(sa_ptr, total_len),
+                        n,
+                        m,
+                        fs,
+                        f,
+                    );
+                    let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                     let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
                     reconstruct_compacted_lms_suffixes_32s_2k_omp(
                         t,
@@ -12348,7 +12351,6 @@ fn libsais_main_32s_recursion(
                         n,
                         k,
                         m,
-                        fs,
                         f,
                         buckets,
                         SaSint::from(use_local_buffer),
@@ -12373,7 +12375,7 @@ fn libsais_main_32s_recursion(
         unsafe {
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
             initialize_buckets_end_32s_2k(k, buckets);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             place_lms_suffixes_histogram_32s_2k(sa, n, k, m, buckets);
         }
 
@@ -12394,19 +12396,18 @@ fn libsais_main_32s_recursion(
         } else {
             16usize
         };
-        let mut buckets_ptr = if let Some(ref mut heap) = heap_buckets {
-            heap.as_mut_ptr()
+        let (mut buckets_ptr, sa_prefix_len) = if let Some(ref mut heap) = heap_buckets {
+            (heap.as_mut_ptr(), total_len)
         } else {
             unsafe {
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
                 let start = if fs_usize >= k_usize + alignment {
-                    let byte_ptr = sa[total_len - k_usize - alignment..].as_mut_ptr() as usize;
+                    let byte_ptr = sa_ptr.add(total_len - k_usize - alignment) as usize;
                     let aligned = align_up(byte_ptr, alignment * mem::size_of::<SaSint>());
                     (aligned - sa_ptr as usize) / mem::size_of::<SaSint>()
                 } else {
                     total_len - k_usize
                 };
-                sa[start..].as_mut_ptr()
+                (sa_ptr.add(start), start)
             }
         };
 
@@ -12431,14 +12432,14 @@ fn libsais_main_32s_recursion(
 
         let m = unsafe {
             let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, k_usize);
             radix_sort_lms_suffixes_32s_1k(t, sa, n, buckets)
         };
         if m > 1 {
             unsafe {
                 let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                 let buckets = std::slice::from_raw_parts_mut(buckets_ptr, k_usize);
                 induce_partial_order_32s_1k_omp(t, sa, n, k, buckets, threads, thread_state);
             }
@@ -12463,12 +12464,9 @@ fn libsais_main_32s_recursion(
                 let new_t_start =
                     total_len - usize::try_from(m - f).expect("m - f must be non-negative");
                 if libsais_main_32s_recursion(
-                    unsafe {
-                        std::slice::from_raw_parts_mut(sa_ptr, total_len)[new_t_start..]
-                            .as_mut_ptr()
-                    },
+                    unsafe { sa_ptr.add(new_t_start) },
                     sa_ptr,
-                    sa_capacity,
+                    new_t_start,
                     m - f,
                     names - f,
                     fs + n - 2 * m + f,
@@ -12518,7 +12516,7 @@ fn libsais_main_32s_recursion(
             }
             unsafe {
                 let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                 let buckets = std::slice::from_raw_parts_mut(buckets_ptr, k_usize);
                 place_lms_suffixes_interval_32s_1k(t, sa, k, m, buckets);
             }
@@ -12526,7 +12524,7 @@ fn libsais_main_32s_recursion(
 
         unsafe {
             let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, k_usize);
             induce_final_order_32s_1k(t, sa, n, k, buckets, threads, thread_state);
         }
@@ -13688,8 +13686,7 @@ pub fn libsais_bwt_aux_omp(
 }
 
 /// Internal helper: compute phi.
-#[doc(hidden)]
-pub fn compute_phi(
+fn compute_phi(
     sa: &[SaSint],
     plcp: &mut [SaSint],
     n: SaSint,
@@ -13728,8 +13725,10 @@ pub fn compute_phi(
 }
 
 /// Internal helper: compute phi (OpenMP variant).
-#[doc(hidden)]
-pub fn compute_phi_omp(sa: &[SaSint], plcp: &mut [SaSint], n: SaSint, threads: SaSint) {
+/// # Safety
+/// For a parallel scatter, the first `n` suffixes must be a permutation of
+/// `0..n`, and the destination must contain at least `n` slots.
+unsafe fn compute_phi_omp(sa: &[SaSint], plcp: &mut [SaSint], n: SaSint, threads: SaSint) {
     if threads == 1 || n < 65_536 {
         compute_phi(sa, plcp, n, 0, n as FastSint);
         return;
@@ -13737,63 +13736,60 @@ pub fn compute_phi_omp(sa: &[SaSint], plcp: &mut [SaSint], n: SaSint, threads: S
 
     let threads_usize = usize::try_from(threads).expect("threads must be non-negative");
     let block_stride = ((n as FastSint) / (threads as FastSint)) & !15;
-    let plcp_addr = plcp.as_mut_ptr() as usize;
+    let plcp = SyncMutPtr::new(plcp);
     let n_usize = usize::try_from(n).expect("n must be non-negative");
 
     for_each_thread(threads_usize, |thread| {
-            let block_start = thread as FastSint * block_stride;
-            let block_size = if thread + 1 < threads_usize {
-                block_stride
-            } else {
-                n as FastSint - block_start
-            };
-            let start = usize::try_from(block_start).expect("omp_block_start must be non-negative");
-            let size = usize::try_from(block_size).expect("omp_block_size must be non-negative");
-            let end = start + size;
-            let mut i = start;
-            let mut k = if block_start > 0 { sa[start - 1] } else { n };
-            let plcp_ptr = plcp_addr as *mut SaSint;
+        let block_start = thread as FastSint * block_stride;
+        let block_size = if thread + 1 < threads_usize {
+            block_stride
+        } else {
+            n as FastSint - block_start
+        };
+        let start = usize::try_from(block_start).expect("omp_block_start must be non-negative");
+        let size = usize::try_from(block_size).expect("omp_block_size must be non-negative");
+        let end = start + size;
+        let mut i = start;
+        let mut k = if block_start > 0 { sa[start - 1] } else { n };
+        let plcp_ptr = plcp.as_ptr();
 
-            let fast_end = block_start + block_size - 64 - 3;
-            while (i as FastSint) < fast_end {
-                unsafe {
-                    // SA is a suffix-array permutation, so each thread writes a disjoint PLCP slot.
-                    *plcp_ptr
-                        .add(usize::try_from(sa[i]).expect("suffix index must be non-negative")) =
-                        k;
-                    k = sa[i];
-                    *plcp_ptr.add(
-                        usize::try_from(sa[i + 1]).expect("suffix index must be non-negative"),
-                    ) = k;
-                    k = sa[i + 1];
-                    *plcp_ptr.add(
-                        usize::try_from(sa[i + 2]).expect("suffix index must be non-negative"),
-                    ) = k;
-                    k = sa[i + 2];
-                    *plcp_ptr.add(
-                        usize::try_from(sa[i + 3]).expect("suffix index must be non-negative"),
-                    ) = k;
-                    k = sa[i + 3];
-                }
-                i += 4;
-            }
-
-            while i < end.min(n_usize) {
-                unsafe {
-                    // SA is a suffix-array permutation, so each thread writes a disjoint PLCP slot.
-                    *plcp_ptr
-                        .add(usize::try_from(sa[i]).expect("suffix index must be non-negative")) =
-                        k;
-                }
+        let fast_end = block_start + block_size - 64 - 3;
+        while (i as FastSint) < fast_end {
+            unsafe {
+                // SA is a suffix-array permutation, so each thread writes a disjoint PLCP slot.
+                *plcp_ptr.add(usize::try_from(sa[i]).expect("suffix index must be non-negative")) =
+                    k;
                 k = sa[i];
-                i += 1;
+                *plcp_ptr
+                    .add(usize::try_from(sa[i + 1]).expect("suffix index must be non-negative")) =
+                    k;
+                k = sa[i + 1];
+                *plcp_ptr
+                    .add(usize::try_from(sa[i + 2]).expect("suffix index must be non-negative")) =
+                    k;
+                k = sa[i + 2];
+                *plcp_ptr
+                    .add(usize::try_from(sa[i + 3]).expect("suffix index must be non-negative")) =
+                    k;
+                k = sa[i + 3];
             }
-        });
+            i += 4;
+        }
+
+        while i < end.min(n_usize) {
+            unsafe {
+                // SA is a suffix-array permutation, so each thread writes a disjoint PLCP slot.
+                *plcp_ptr.add(usize::try_from(sa[i]).expect("suffix index must be non-negative")) =
+                    k;
+            }
+            k = sa[i];
+            i += 1;
+        }
+    });
 }
 
 /// Internal helper: compute plcp.
-#[doc(hidden)]
-pub fn compute_plcp(
+fn compute_plcp(
     t: &[u8],
     plcp: &mut [SaSint],
     n: FastSint,
@@ -13818,8 +13814,7 @@ pub fn compute_plcp(
 }
 
 /// Internal helper: compute plcp (OpenMP variant).
-#[doc(hidden)]
-pub fn compute_plcp_omp(t: &[u8], plcp: &mut [SaSint], n: SaSint, threads: SaSint) {
+fn compute_plcp_omp(t: &[u8], plcp: &mut [SaSint], n: SaSint, threads: SaSint) {
     if threads == 1 || n < 65_536 {
         compute_plcp(t, plcp, n as FastSint, 0, n as FastSint);
         return;
@@ -13850,8 +13845,7 @@ pub fn compute_plcp_omp(t: &[u8], plcp: &mut [SaSint], n: SaSint, threads: SaSin
 }
 
 /// Internal helper: compute plcp gsa.
-#[doc(hidden)]
-pub fn compute_plcp_gsa(
+fn compute_plcp_gsa(
     t: &[u8],
     plcp: &mut [SaSint],
     omp_block_start: FastSint,
@@ -13873,8 +13867,7 @@ pub fn compute_plcp_gsa(
 }
 
 /// Internal helper: compute plcp gsa (OpenMP variant).
-#[doc(hidden)]
-pub fn compute_plcp_gsa_omp(t: &[u8], plcp: &mut [SaSint], n: SaSint, threads: SaSint) {
+fn compute_plcp_gsa_omp(t: &[u8], plcp: &mut [SaSint], n: SaSint, threads: SaSint) {
     if threads == 1 || n < 65_536 {
         compute_plcp_gsa(t, plcp, 0, n as FastSint);
         return;
@@ -13904,8 +13897,7 @@ pub fn compute_plcp_gsa_omp(t: &[u8], plcp: &mut [SaSint], n: SaSint, threads: S
 }
 
 /// Internal helper: compute plcp int.
-#[doc(hidden)]
-pub fn compute_plcp_int(
+fn compute_plcp_int(
     t: &[SaSint],
     plcp: &mut [SaSint],
     n: FastSint,
@@ -13930,8 +13922,7 @@ pub fn compute_plcp_int(
 }
 
 /// Internal helper: compute plcp int (OpenMP variant).
-#[doc(hidden)]
-pub fn compute_plcp_int_omp(t: &[SaSint], plcp: &mut [SaSint], n: SaSint, threads: SaSint) {
+fn compute_plcp_int_omp(t: &[SaSint], plcp: &mut [SaSint], n: SaSint, threads: SaSint) {
     if threads == 1 || n < 65_536 {
         compute_plcp_int(t, plcp, n as FastSint, 0, n as FastSint);
         return;
@@ -13962,8 +13953,7 @@ pub fn compute_plcp_int_omp(t: &[SaSint], plcp: &mut [SaSint], n: SaSint, thread
 }
 
 /// Internal helper: compute lcp.
-#[doc(hidden)]
-pub fn compute_lcp(
+fn compute_lcp(
     plcp: &[SaSint],
     sa: &[SaSint],
     lcp: &mut [SaSint],
@@ -13999,8 +13989,6 @@ pub fn compute_lcp_omp(
     assert!(lcp.len() >= n_usize);
     let threads_usize = usize::try_from(threads).expect("threads must be non-negative");
     let chunk_size = ((n_usize / threads_usize) & !15usize).max(16);
-    let plcp_ptr = plcp.as_ptr() as usize;
-    let sa_ptr = sa.as_ptr() as usize;
     run_rayon_with_threads(threads_usize, || {
         lcp[..n_usize]
             .par_chunks_mut(chunk_size)
@@ -14008,8 +13996,8 @@ pub fn compute_lcp_omp(
             .for_each(|(chunk_index, chunk)| {
                 let start = chunk_index * chunk_size;
                 let dst_ptr = chunk.as_mut_ptr();
-                let sa_ptr = sa_ptr as *const SaSint;
-                let plcp_ptr = plcp_ptr as *const SaSint;
+                let sa_ptr = sa.as_ptr();
+                let plcp_ptr = plcp.as_ptr();
                 for offset in 0..chunk.len() {
                     let i = start + offset;
                     let suffix = unsafe { *sa_ptr.add(i) };
@@ -14046,7 +14034,7 @@ pub fn libsais_plcp(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint {
     }
 
     let n = SaSint::try_from(t.len()).expect("input length must fit SaSint");
-    compute_phi_omp(sa, plcp, n, 1);
+    compute_phi(sa, plcp, n, 0, n as FastSint);
     compute_plcp_omp(t, plcp, n, 1);
     0
 }
@@ -14076,7 +14064,7 @@ pub fn libsais_plcp_gsa(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint 
     }
 
     let n = SaSint::try_from(t.len()).expect("input length must fit SaSint");
-    compute_phi_omp(sa, plcp, n, 1);
+    compute_phi(sa, plcp, n, 0, n as FastSint);
     compute_plcp_gsa_omp(t, plcp, n, 1);
     0
 }
@@ -14103,7 +14091,7 @@ pub fn libsais_plcp_int(t: &[SaSint], sa: &[SaSint], plcp: &mut [SaSint]) -> SaS
     }
 
     let n = SaSint::try_from(t.len()).expect("input length must fit SaSint");
-    compute_phi_omp(sa, plcp, n, 1);
+    compute_phi(sa, plcp, n, 0, n as FastSint);
     compute_plcp_int_omp(t, plcp, n, 1);
     0
 }
@@ -14150,7 +14138,16 @@ pub fn libsais_lcp(plcp: &[SaSint], sa: &[SaSint], lcp: &mut [SaSint]) -> SaSint
 ///
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
-pub fn libsais_plcp_omp(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint], threads: SaSint) -> SaSint {
+///
+/// # Safety
+/// When the parallel scatter runs, `sa` must be a permutation of
+/// `0..t.len()`. In particular, its destinations must be in bounds and unique.
+pub unsafe fn libsais_plcp_omp(
+    t: &[u8],
+    sa: &[SaSint],
+    plcp: &mut [SaSint],
+    threads: SaSint,
+) -> SaSint {
     if threads < 0 {
         return -1;
     }
@@ -14166,7 +14163,9 @@ pub fn libsais_plcp_omp(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint], threads: S
 
     let n = SaSint::try_from(t.len()).expect("input length must fit SaSint");
     let threads = normalize_omp_threads(threads);
-    compute_phi_omp(sa, plcp, n, threads);
+    // SAFETY: the public API requires unique, in-bounds scatter destinations,
+    // and both slice lengths have been checked.
+    unsafe { compute_phi_omp(sa, plcp, n, threads) };
     compute_plcp_omp(t, plcp, n, threads);
     0
 }
@@ -14182,7 +14181,11 @@ pub fn libsais_plcp_omp(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint], threads: S
 ///
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
-pub fn libsais_plcp_gsa_omp(
+///
+/// # Safety
+/// When the parallel scatter runs, `sa` must be a permutation of
+/// `0..t.len()`. In particular, its destinations must be in bounds and unique.
+pub unsafe fn libsais_plcp_gsa_omp(
     t: &[u8],
     sa: &[SaSint],
     plcp: &mut [SaSint],
@@ -14203,7 +14206,9 @@ pub fn libsais_plcp_gsa_omp(
 
     let n = SaSint::try_from(t.len()).expect("input length must fit SaSint");
     let threads = normalize_omp_threads(threads);
-    compute_phi_omp(sa, plcp, n, threads);
+    // SAFETY: the public API requires unique, in-bounds scatter destinations,
+    // and both slice lengths have been checked.
+    unsafe { compute_phi_omp(sa, plcp, n, threads) };
     compute_plcp_gsa_omp(t, plcp, n, threads);
     0
 }
@@ -14219,7 +14224,11 @@ pub fn libsais_plcp_gsa_omp(
 ///
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
-pub fn libsais_plcp_int_omp(
+///
+/// # Safety
+/// When the parallel scatter runs, `sa` must be a permutation of
+/// `0..t.len()`. In particular, its destinations must be in bounds and unique.
+pub unsafe fn libsais_plcp_int_omp(
     t: &[SaSint],
     sa: &[SaSint],
     plcp: &mut [SaSint],
@@ -14240,7 +14249,9 @@ pub fn libsais_plcp_int_omp(
 
     let n = SaSint::try_from(t.len()).expect("input length must fit SaSint");
     let threads = normalize_omp_threads(threads);
-    compute_phi_omp(sa, plcp, n, threads);
+    // SAFETY: the public API requires unique, in-bounds scatter destinations,
+    // and both slice lengths have been checked.
+    unsafe { compute_phi_omp(sa, plcp, n, threads) };
     compute_plcp_int_omp(t, plcp, n, threads);
     0
 }
@@ -14286,8 +14297,7 @@ pub fn libsais_lcp_omp(
 }
 
 /// Internal helper: unbwt compute histogram.
-#[doc(hidden)]
-pub fn unbwt_compute_histogram(t: &[u8], n: FastSint, count: &mut [SaUint]) {
+fn unbwt_compute_histogram(t: &[u8], n: FastSint, count: &mut [SaUint]) {
     let n = usize::try_from(n).expect("n must be non-negative");
     assert!(count.len() >= ALPHABET_SIZE);
     for &byte in &t[..n] {
@@ -14296,8 +14306,7 @@ pub fn unbwt_compute_histogram(t: &[u8], n: FastSint, count: &mut [SaUint]) {
 }
 
 /// Internal helper: unbwt transpose bucket2.
-#[doc(hidden)]
-pub fn unbwt_transpose_bucket2(bucket2: &mut [SaUint]) {
+fn unbwt_transpose_bucket2(bucket2: &mut [SaUint]) {
     assert!(bucket2.len() >= ALPHABET_SIZE * ALPHABET_SIZE);
     for x in 0..ALPHABET_SIZE {
         for y in x + 1..ALPHABET_SIZE {
@@ -14307,8 +14316,7 @@ pub fn unbwt_transpose_bucket2(bucket2: &mut [SaUint]) {
 }
 
 /// Internal helper: unbwt compute bigram histogram single.
-#[doc(hidden)]
-pub fn unbwt_compute_bigram_histogram_single(
+fn unbwt_compute_bigram_histogram_single(
     t: &[u8],
     bucket1: &mut [SaUint],
     bucket2: &mut [SaUint],
@@ -14338,8 +14346,7 @@ pub fn unbwt_compute_bigram_histogram_single(
 }
 
 /// Internal helper: unbwt calculate fastbits.
-#[doc(hidden)]
-pub fn unbwt_calculate_fastbits(
+fn unbwt_calculate_fastbits(
     bucket2: &mut [SaUint],
     fastbits: &mut [u16],
     lastc: FastUint,
@@ -14370,8 +14377,7 @@ pub fn unbwt_calculate_fastbits(
 }
 
 /// Internal helper: unbwt calculate bi psi.
-#[doc(hidden)]
-pub fn unbwt_calculate_bi_psi(
+fn unbwt_calculate_bi_psi(
     t: &[u8],
     p: &mut [SaUint],
     bucket1: &mut [SaUint],
@@ -14425,9 +14431,8 @@ pub fn unbwt_calculate_bi_psi(
 }
 
 /// Internal helper: unbwt calculate biPSI.
-#[doc(hidden)]
 #[allow(dead_code, non_snake_case)]
-pub fn unbwt_calculate_biPSI(
+fn unbwt_calculate_biPSI(
     t: &[u8],
     p: &mut [SaUint],
     bucket1: &mut [SaUint],
@@ -14448,8 +14453,7 @@ pub fn unbwt_calculate_biPSI(
 }
 
 /// Internal helper: unbwt init single.
-#[doc(hidden)]
-pub fn unbwt_init_single(
+fn unbwt_init_single(
     t: &[u8],
     p: &mut [SaUint],
     n: SaSint,
@@ -14483,8 +14487,7 @@ pub fn unbwt_init_single(
 }
 
 /// Internal helper: unbwt compute bigram histogram parallel.
-#[doc(hidden)]
-pub fn unbwt_compute_bigram_histogram_parallel(
+fn unbwt_compute_bigram_histogram_parallel(
     t: &[u8],
     index: FastUint,
     bucket1: &mut [SaUint],
@@ -14509,8 +14512,7 @@ pub fn unbwt_compute_bigram_histogram_parallel(
 }
 
 /// Internal helper: unbwt init parallel.
-#[doc(hidden)]
-pub fn unbwt_init_parallel(
+fn unbwt_init_parallel(
     t: &[u8],
     p: &mut [SaUint],
     n: SaSint,
@@ -14670,8 +14672,7 @@ fn unbwt_resolve_symbol(bucket2: &[SaUint], fastbits: &[u16], shift: FastUint, p
 }
 
 /// Internal helper: unbwt decode 1.
-#[doc(hidden)]
-pub fn unbwt_decode_1(
+fn unbwt_decode_1(
     u: &mut [u8],
     p: &[SaUint],
     bucket2: &[SaUint],
@@ -14695,8 +14696,7 @@ pub fn unbwt_decode_1(
 }
 
 /// Internal helper: unbwt decode 2.
-#[doc(hidden)]
-pub fn unbwt_decode_2(
+fn unbwt_decode_2(
     u: &mut [u8],
     p: &[SaUint],
     bucket2: &[SaUint],
@@ -14713,8 +14713,7 @@ pub fn unbwt_decode_2(
 }
 
 /// Internal helper: unbwt decode 3.
-#[doc(hidden)]
-pub fn unbwt_decode_3(
+fn unbwt_decode_3(
     u: &mut [u8],
     p: &[SaUint],
     bucket2: &[SaUint],
@@ -14741,8 +14740,7 @@ pub fn unbwt_decode_3(
 }
 
 /// Internal helper: unbwt decode 4.
-#[doc(hidden)]
-pub fn unbwt_decode_4(
+fn unbwt_decode_4(
     u: &mut [u8],
     p: &[SaUint],
     bucket2: &[SaUint],
@@ -14779,8 +14777,7 @@ pub fn unbwt_decode_4(
 }
 
 /// Internal helper: unbwt decode 5.
-#[doc(hidden)]
-pub fn unbwt_decode_5(
+fn unbwt_decode_5(
     u: &mut [u8],
     p: &[SaUint],
     bucket2: &[SaUint],
@@ -14827,8 +14824,7 @@ pub fn unbwt_decode_5(
 }
 
 /// Internal helper: unbwt decode 6.
-#[doc(hidden)]
-pub fn unbwt_decode_6(
+fn unbwt_decode_6(
     u: &mut [u8],
     p: &[SaUint],
     bucket2: &[SaUint],
@@ -14885,8 +14881,7 @@ pub fn unbwt_decode_6(
 }
 
 /// Internal helper: unbwt decode 7.
-#[doc(hidden)]
-pub fn unbwt_decode_7(
+fn unbwt_decode_7(
     u: &mut [u8],
     p: &[SaUint],
     bucket2: &[SaUint],
@@ -14953,8 +14948,7 @@ pub fn unbwt_decode_7(
 }
 
 /// Internal helper: unbwt decode 8.
-#[doc(hidden)]
-pub fn unbwt_decode_8(
+fn unbwt_decode_8(
     u: &mut [u8],
     p: &[SaUint],
     bucket2: &[SaUint],
@@ -15031,8 +15025,7 @@ pub fn unbwt_decode_8(
 }
 
 /// Internal helper: unbwt decode.
-#[doc(hidden)]
-pub fn unbwt_decode(
+fn unbwt_decode(
     u: &mut [u8],
     p: &[SaUint],
     n: SaSint,
@@ -15339,8 +15332,7 @@ pub fn unbwt_decode(
 }
 
 /// Internal helper: unbwt decode (OpenMP variant).
-#[doc(hidden)]
-pub fn unbwt_decode_omp(
+fn unbwt_decode_omp(
     t: &[u8],
     u: &mut [u8],
     p: &[SaUint],
@@ -15365,31 +15357,37 @@ pub fn unbwt_decode_omp(
 
     let u_ptr = SyncMutPtr::new(u);
     for_each_thread(max_threads, |thread| {
-            let block_size = block_stride + usize::from(thread < block_remainder);
-            let block_start = block_stride * thread + thread.min(block_remainder);
-            let u = unsafe { u_ptr.as_slice() };
-            unbwt_decode(
-                &mut u[r_usize * block_start..],
-                p,
-                n,
-                r,
-                &i[block_start..],
-                bucket2,
-                fastbits,
-                block_size as FastSint,
-                if thread + 1 < max_threads {
-                    r_usize
-                } else {
-                    remainder
-                },
-            );
-        });
+        let block_size = block_stride + usize::from(thread < block_remainder);
+        let block_start = block_stride * thread + thread.min(block_remainder);
+        let start = r_usize * block_start;
+        let end = if thread + 1 == max_threads {
+            n as usize
+        } else {
+            start + r_usize * block_size
+        };
+        // SAFETY: each worker borrows its own output blocks.
+        let output = unsafe { u_ptr.slice_mut(start..end) };
+        unbwt_decode(
+            output,
+            p,
+            n,
+            r,
+            &i[block_start..],
+            bucket2,
+            fastbits,
+            block_size as FastSint,
+            if thread + 1 < max_threads {
+                r_usize
+            } else {
+                remainder
+            },
+        );
+    });
     u[usize::try_from(n).expect("n must be non-negative") - 1] = lastc;
 }
 
 /// Internal helper: unbwt core.
-#[doc(hidden)]
-pub fn unbwt_core(
+fn unbwt_core(
     t: &[u8],
     u: &mut [u8],
     p: &mut [SaUint],
@@ -15413,8 +15411,7 @@ pub fn unbwt_core(
 }
 
 /// Internal helper: unbwt main.
-#[doc(hidden)]
-pub fn unbwt_main(
+fn unbwt_main(
     t: &[u8],
     u: &mut [u8],
     p: &mut [SaUint],
@@ -15461,8 +15458,7 @@ pub fn unbwt_main(
 }
 
 /// Internal helper: unbwt main ctx.
-#[doc(hidden)]
-pub fn unbwt_main_ctx(
+fn unbwt_main_ctx(
     ctx: &mut UnbwtContext,
     t: &[u8],
     u: &mut [u8],
@@ -15826,8 +15822,7 @@ pub fn libsais_unbwt_aux_omp(
 }
 
 /// Internal helper: bwt copy 8u.
-#[doc(hidden)]
-pub fn bwt_copy_8u(u: &mut [u8], a: &[SaSint], n: SaSint) {
+fn bwt_copy_8u(u: &mut [u8], a: &[SaSint], n: SaSint) {
     if n <= 0 {
         return;
     }
@@ -15851,7 +15846,6 @@ pub fn bwt_copy_8u_omp(u: &mut [u8], a: &[SaSint], n: SaSint, threads: SaSint) {
     assert!(a.len() >= n_usize);
     let threads_usize = usize::try_from(threads).expect("threads must be non-negative");
     let chunk_size = ((n_usize / threads_usize) & !15usize).max(16);
-    let a_ptr = a.as_ptr() as usize;
     run_rayon_with_threads(threads_usize, || {
         u[..n_usize]
             .par_chunks_mut(chunk_size)
@@ -15859,7 +15853,7 @@ pub fn bwt_copy_8u_omp(u: &mut [u8], a: &[SaSint], n: SaSint, threads: SaSint) {
             .for_each(|(chunk_index, chunk)| {
                 let start = chunk_index * chunk_size;
                 let dst_ptr = chunk.as_mut_ptr();
-                let src_ptr = unsafe { (a_ptr as *const SaSint).add(start) };
+                let src_ptr = unsafe { a.as_ptr().add(start) };
                 for offset in 0..chunk.len() {
                     unsafe {
                         *dst_ptr.add(offset) = *src_ptr.add(offset) as u8;
@@ -15870,8 +15864,8 @@ pub fn bwt_copy_8u_omp(u: &mut [u8], a: &[SaSint], n: SaSint, threads: SaSint) {
 }
 
 /// Internal helper: accumulate counts s32 2.
-#[doc(hidden)]
-pub fn accumulate_counts_s32_2(bucket00: &mut [SaSint], bucket01: &[SaSint]) {
+#[cfg(all(test, feature = "upstream-c"))]
+fn accumulate_counts_s32_2(bucket00: &mut [SaSint], bucket01: &[SaSint]) {
     assert_eq!(bucket00.len(), bucket01.len());
     for (dst, src) in bucket00.iter_mut().zip(bucket01.iter()) {
         *dst += *src;
@@ -15879,8 +15873,8 @@ pub fn accumulate_counts_s32_2(bucket00: &mut [SaSint], bucket01: &[SaSint]) {
 }
 
 /// Internal helper: accumulate counts s32 3.
-#[doc(hidden)]
-pub fn accumulate_counts_s32_3(bucket00: &mut [SaSint], bucket01: &[SaSint], bucket02: &[SaSint]) {
+#[cfg(all(test, feature = "upstream-c"))]
+fn accumulate_counts_s32_3(bucket00: &mut [SaSint], bucket01: &[SaSint], bucket02: &[SaSint]) {
     assert_eq!(bucket00.len(), bucket01.len());
     assert_eq!(bucket00.len(), bucket02.len());
     for ((dst, src1), src2) in bucket00
@@ -15893,8 +15887,8 @@ pub fn accumulate_counts_s32_3(bucket00: &mut [SaSint], bucket01: &[SaSint], buc
 }
 
 /// Internal helper: accumulate counts s32 4.
-#[doc(hidden)]
-pub fn accumulate_counts_s32_4(
+#[cfg(all(test, feature = "upstream-c"))]
+fn accumulate_counts_s32_4(
     bucket00: &mut [SaSint],
     bucket01: &[SaSint],
     bucket02: &[SaSint],
@@ -15914,8 +15908,8 @@ pub fn accumulate_counts_s32_4(
 }
 
 /// Internal helper: accumulate counts s32 5.
-#[doc(hidden)]
-pub fn accumulate_counts_s32_5(
+#[cfg(all(test, feature = "upstream-c"))]
+fn accumulate_counts_s32_5(
     bucket00: &mut [SaSint],
     bucket01: &[SaSint],
     bucket02: &[SaSint],
@@ -15938,8 +15932,8 @@ pub fn accumulate_counts_s32_5(
 }
 
 /// Internal helper: accumulate counts s32 6.
-#[doc(hidden)]
-pub fn accumulate_counts_s32_6(
+#[cfg(all(test, feature = "upstream-c"))]
+fn accumulate_counts_s32_6(
     bucket00: &mut [SaSint],
     bucket01: &[SaSint],
     bucket02: &[SaSint],
@@ -15965,8 +15959,8 @@ pub fn accumulate_counts_s32_6(
 }
 
 /// Internal helper: accumulate counts s32 7.
-#[doc(hidden)]
-pub fn accumulate_counts_s32_7(
+#[cfg(all(test, feature = "upstream-c"))]
+fn accumulate_counts_s32_7(
     bucket00: &mut [SaSint],
     bucket01: &[SaSint],
     bucket02: &[SaSint],
@@ -15995,8 +15989,8 @@ pub fn accumulate_counts_s32_7(
 }
 
 /// Internal helper: accumulate counts s32 8.
-#[doc(hidden)]
-pub fn accumulate_counts_s32_8(
+#[cfg(all(test, feature = "upstream-c"))]
+fn accumulate_counts_s32_8(
     bucket00: &mut [SaSint],
     bucket01: &[SaSint],
     bucket02: &[SaSint],
@@ -16028,8 +16022,8 @@ pub fn accumulate_counts_s32_8(
 }
 
 /// Internal helper: accumulate counts s32 9.
-#[doc(hidden)]
-pub fn accumulate_counts_s32_9(
+#[cfg(all(test, feature = "upstream-c"))]
+fn accumulate_counts_s32_9(
     bucket00: &mut [SaSint],
     bucket01: &[SaSint],
     bucket02: &[SaSint],
@@ -16064,9 +16058,10 @@ pub fn accumulate_counts_s32_9(
 }
 
 /// Internal helper: accumulate counts s32.
-#[doc(hidden)]
-pub fn accumulate_counts_s32(
-    buckets: &mut [SaSint],
+// SAFETY requirement: no other worker accesses these columns.
+unsafe fn accumulate_counts_s32(
+    buckets: &SyncMutPtr<'_, SaSint>,
+    column: usize,
     bucket_size: FastSint,
     bucket_stride: FastSint,
     mut num_buckets: FastSint,
@@ -16078,25 +16073,26 @@ pub fn accumulate_counts_s32(
     let bucket_size = usize::try_from(bucket_size).expect("bucket_size must be non-negative");
     let bucket_stride = usize::try_from(bucket_stride).expect("bucket_stride must be non-negative");
     let num_buckets_usize = usize::try_from(num_buckets).expect("num_buckets must be non-negative");
-    assert!(buckets.len() >= bucket_size + (num_buckets_usize - 1) * bucket_stride);
-    let bucket00_start = (num_buckets_usize - 1) * bucket_stride;
+    let bucket00_start = column + (num_buckets_usize - 1) * bucket_stride;
 
     while num_buckets >= 9 {
         let start = bucket00_start
             - usize::try_from(num_buckets - 9).expect("non-negative") * bucket_stride;
-        accumulate_counts_at(buckets, start, bucket_size, bucket_stride, 9);
+        unsafe { accumulate_counts_at(buckets, start, bucket_size, bucket_stride, 9) };
         num_buckets -= 8;
     }
 
     match num_buckets {
         1 => {}
-        2..=8 => accumulate_counts_at(
-            buckets,
-            bucket00_start,
-            bucket_size,
-            bucket_stride,
-            usize::try_from(num_buckets).expect("non-negative"),
-        ),
+        2..=8 => unsafe {
+            accumulate_counts_at(
+                buckets,
+                bucket00_start,
+                bucket_size,
+                bucket_stride,
+                usize::try_from(num_buckets).expect("non-negative"),
+            )
+        },
         _ => {}
     }
 }
@@ -16140,8 +16136,8 @@ impl<'a> SharedMutArray<'a> {
     }
 }
 
-fn accumulate_counts_at(
-    buckets: &mut [SaSint],
+unsafe fn accumulate_counts_at(
+    buckets: &SyncMutPtr<'_, SaSint>,
     bucket00_start: usize,
     bucket_size: usize,
     bucket_stride: usize,
@@ -16156,18 +16152,13 @@ fn accumulate_counts_at(
     for i in 0..count {
         let start = bucket00_start - i * bucket_stride;
         let end = start + bucket_size;
-        for (sum, value) in sums.iter_mut().zip(buckets[start..end].iter()) {
+        let source = unsafe { buckets.slice_mut(start..end) };
+        for (sum, value) in sums.iter_mut().zip(source.iter()) {
             *sum += *value;
         }
     }
 
-    buckets[bucket00_start..dst_end].copy_from_slice(&sums);
-}
-
-/// Internal helper: thread state size.
-#[doc(hidden)]
-pub fn thread_state_size() -> usize {
-    mem::size_of::<ThreadState>()
+    unsafe { buckets.slice_mut(bucket00_start..dst_end) }.copy_from_slice(&sums);
 }
 
 #[cfg(all(test, feature = "upstream-c"))]
@@ -17738,7 +17729,8 @@ mod tests {
             },
         ];
 
-        place_cached_suffixes(&mut sa, &cache, 0, cache.len() as FastSint);
+        // SAFETY: all symbols in the fixture are valid suffix-array indices.
+        unsafe { place_cached_suffixes(sa.as_mut_ptr(), &cache, 0, cache.len() as FastSint) };
 
         assert_eq!(sa[2], 10);
         assert_eq!(sa[5], 20);
@@ -17770,9 +17762,8 @@ mod tests {
                 index: 30,
             },
         ];
-        let cache_len = cache.len() as FastSint;
-
-        compact_and_place_cached_suffixes(&mut sa, &mut cache, 0, cache_len);
+        // SAFETY: all nonnegative symbols in the fixture are valid SA indices.
+        unsafe { compact_and_place_cached_suffixes(sa.as_mut_ptr(), &mut cache) };
 
         assert_eq!(sa[2], 10);
         assert_eq!(sa[5], 20);
@@ -18005,7 +17996,7 @@ mod tests {
         let mut induction_bucket = vec![0; 2 * ALPHABET_SIZE];
         induction_bucket[buckets_index2(0, 0)] = 2;
         induction_bucket[buckets_index2(1, 0)] = 4;
-        radix_sort_lms_suffixes_8u(&t, &mut sa, &mut induction_bucket, 4, 4);
+        unsafe { radix_sort_lms_suffixes_8u(&t, &SyncMutPtr::new(&mut sa), &mut induction_bucket, 4, 4) };
         assert_eq!(&sa[..4], &[1, 3, 0, 2]);
     }
 
@@ -18563,7 +18554,8 @@ mod tests {
                 symbol: 1,
             },
         ];
-        partial_sorting_scan_left_to_right_8u_block_place(&mut sa, &mut buckets, 2, &cache, 2, 0);
+        // SAFETY: this test owns the SA and sample destinations.
+        unsafe { partial_sorting_scan_left_to_right_8u_block_place(&SyncMutPtr::new(&mut sa), &mut buckets, 2, &cache, 2, 0) };
         assert!(sa[0] != 0 || sa[1] != 0);
     }
 
@@ -18923,7 +18915,7 @@ mod tests {
     fn renumber_lms_suffixes_8u_writes_names_into_second_half() {
         let mut sa = vec![1 | SAINT_MIN, 3, 0, 0];
 
-        let name = renumber_lms_suffixes_8u(&mut sa, 2, 0, 0, 2);
+        let name = unsafe { renumber_lms_suffixes_8u(&SyncMutPtr::new(&mut sa), 2, 0, 0, 2) };
 
         assert_eq!(name, 1);
         assert_eq!(sa[2], SAINT_MIN);
@@ -18935,7 +18927,7 @@ mod tests {
         let mut sa_rust = vec![1 | SAINT_MIN, 3, 0, 0];
         let mut sa_c = sa_rust.clone();
 
-        let rust_name = renumber_lms_suffixes_8u(&mut sa_rust, 2, 0, 0, 2);
+        let rust_name = unsafe { renumber_lms_suffixes_8u(&SyncMutPtr::new(&mut sa_rust), 2, 0, 0, 2) };
         let c_name = unsafe { probe_renumber_lms_suffixes_8u(sa_c.as_mut_ptr(), 2, 0, 0, 2) };
 
         assert_eq!(rust_name, c_name);
@@ -18946,7 +18938,7 @@ mod tests {
     fn gather_marked_lms_suffixes_moves_negative_marked_entries_to_tail() {
         let mut sa = vec![0, 0, 1 | SAINT_MIN, 3];
 
-        let l = gather_marked_lms_suffixes(&mut sa, 2, 4, 0, 2);
+        let l = unsafe { gather_marked_lms_suffixes(&SyncMutPtr::new(&mut sa), 2, 4, 0, 2) };
 
         assert_eq!(l, 3);
         assert_eq!(sa[3], 1);
@@ -18957,7 +18949,7 @@ mod tests {
         let mut sa_rust = vec![0, 0, 1 | SAINT_MIN, 3];
         let mut sa_c = sa_rust.clone();
 
-        let rust_l = gather_marked_lms_suffixes(&mut sa_rust, 2, 4, 0, 2);
+        let rust_l = unsafe { gather_marked_lms_suffixes(&SyncMutPtr::new(&mut sa_rust), 2, 4, 0, 2) };
         let c_l = unsafe { probe_gather_marked_lms_suffixes(sa_c.as_mut_ptr(), 2, 4, 0, 2) };
 
         assert_eq!(rust_l, c_l);
@@ -18991,7 +18983,7 @@ mod tests {
         let mut single = input.clone();
         let mut threaded = input;
         let mut thread_state = alloc_thread_state(4).unwrap();
-        let single_name = renumber_lms_suffixes_8u(&mut single, m as SaSint, 0, 0, m as FastSint);
+        let single_name = unsafe { renumber_lms_suffixes_8u(&SyncMutPtr::new(&mut single), m as SaSint, 0, 0, m as FastSint) };
         let threaded_name =
             renumber_lms_suffixes_8u_omp(&mut threaded, m as SaSint, 4, &mut thread_state);
 
@@ -19017,7 +19009,7 @@ mod tests {
         let mut single = input.clone();
         let mut threaded = input;
         let mut thread_state = alloc_thread_state(4).unwrap();
-        let _ = gather_marked_lms_suffixes(&mut single, 0, n as FastSint, 0, half_n as FastSint);
+        let _ = unsafe { gather_marked_lms_suffixes(&SyncMutPtr::new(&mut single), 0, n as FastSint, 0, half_n as FastSint) };
         gather_marked_lms_suffixes_omp(&mut threaded, n as SaSint, 0, 0, 4, &mut thread_state);
 
         assert_eq!(&threaded[n - marked_count..], &single[n - marked_count..]);
@@ -19092,7 +19084,7 @@ mod tests {
     fn renumber_distinct_lms_suffixes_32s_4k_masks_sources_and_writes_second_half() {
         let mut sa = vec![1 | SAINT_MIN, 3 | SAINT_MIN, 0, 0];
 
-        let name = renumber_distinct_lms_suffixes_32s_4k(&mut sa, 2, 1, 0, 2);
+        let name = unsafe { renumber_distinct_lms_suffixes_32s_4k(&SyncMutPtr::new(&mut sa), 2, 1, 0, 2) };
 
         assert_eq!(name, 3);
         assert_eq!(sa[0], 1);
@@ -19106,7 +19098,7 @@ mod tests {
         let mut sa_rust = vec![1 | SAINT_MIN, 3 | SAINT_MIN, 0, 0];
         let mut sa_c = sa_rust.clone();
 
-        let rust_name = renumber_distinct_lms_suffixes_32s_4k(&mut sa_rust, 2, 1, 0, 2);
+        let rust_name = unsafe { renumber_distinct_lms_suffixes_32s_4k(&SyncMutPtr::new(&mut sa_rust), 2, 1, 0, 2) };
         let c_name =
             unsafe { probe_renumber_distinct_lms_suffixes_32s_4k(sa_c.as_mut_ptr(), 2, 1, 0, 2) };
 
@@ -19174,7 +19166,7 @@ mod tests {
     fn reconstruct_lms_suffixes_maps_indices_from_tail_interval() {
         let mut sa = vec![0, 1, 2, 7, 11, 13];
 
-        reconstruct_lms_suffixes(&mut sa, 6, 3, 0, 3);
+        reconstruct_lms_suffixes_omp(&mut sa, 6, 3, 1);
 
         assert_eq!(&sa[..3], &[7, 11, 13]);
     }
@@ -19202,7 +19194,7 @@ mod tests {
 
         let mut single = input.clone();
         let mut threaded = input;
-        reconstruct_lms_suffixes(&mut single, n as SaSint, m as SaSint, 0, m as FastSint);
+        reconstruct_lms_suffixes_omp(&mut single, n as SaSint, m as SaSint, 1);
         reconstruct_lms_suffixes_omp(&mut threaded, n as SaSint, m as SaSint, 4);
 
         assert_eq!(threaded, single);
@@ -19496,15 +19488,11 @@ mod tests {
         run_rayon_with_threads(4, || {
             (0..4usize).into_par_iter().for_each(|thread_num| {
                 let relative_start = thread_num * LIBSAIS_PER_THREAD_CACHE_SIZE;
-                let sa = unsafe { sa_ptr.as_slice() };
-                let cache = unsafe { cache_ptr.as_slice() };
-                final_sorting_scan_left_to_right_32s_block_gather(
-                    &t,
-                    sa,
-                    &mut cache[relative_start..relative_start + LIBSAIS_PER_THREAD_CACHE_SIZE],
-                    (block_start + relative_start) as FastSint,
-                    LIBSAIS_PER_THREAD_CACHE_SIZE as FastSint,
-                );
+                let sa_start = block_start + relative_start;
+                // SAFETY: this test partitions both buffers by worker.
+                let sa = unsafe { sa_ptr.slice_mut(sa_start..sa_start + LIBSAIS_PER_THREAD_CACHE_SIZE) };
+                let cache = unsafe { cache_ptr.slice_mut(relative_start..relative_start + LIBSAIS_PER_THREAD_CACHE_SIZE) };
+                final_sorting_scan_left_to_right_32s_block_gather(&t, sa, cache, 0, LIBSAIS_PER_THREAD_CACHE_SIZE as FastSint);
             });
         });
 
@@ -19761,15 +19749,11 @@ mod tests {
         run_rayon_with_threads(4, || {
             (0..4usize).into_par_iter().for_each(|thread_num| {
                 let relative_start = thread_num * LIBSAIS_PER_THREAD_CACHE_SIZE;
-                let sa = unsafe { sa_ptr.as_slice() };
-                let cache = unsafe { cache_ptr.as_slice() };
-                final_sorting_scan_right_to_left_32s_block_gather(
-                    &t,
-                    sa,
-                    &mut cache[relative_start..relative_start + LIBSAIS_PER_THREAD_CACHE_SIZE],
-                    (block_start + relative_start) as FastSint,
-                    LIBSAIS_PER_THREAD_CACHE_SIZE as FastSint,
-                );
+                let sa_start = block_start + relative_start;
+                // SAFETY: this test partitions both buffers by worker.
+                let sa = unsafe { sa_ptr.slice_mut(sa_start..sa_start + LIBSAIS_PER_THREAD_CACHE_SIZE) };
+                let cache = unsafe { cache_ptr.slice_mut(relative_start..relative_start + LIBSAIS_PER_THREAD_CACHE_SIZE) };
+                final_sorting_scan_right_to_left_32s_block_gather(&t, sa, cache, 0, LIBSAIS_PER_THREAD_CACHE_SIZE as FastSint);
             });
         });
 
@@ -20063,7 +20047,7 @@ mod tests {
         let mut t = vec![0, 0, 0, 0];
         let mut sa = vec![0, 2, -1, 5];
 
-        let f = renumber_unique_and_nonunique_lms_suffixes_32s(&mut t, &mut sa, 2, 0, 0, 2);
+        let f = unsafe { renumber_unique_and_nonunique_lms_suffixes_32s(&SyncMutPtr::new(&mut t), &SyncMutPtr::new(&mut sa), 2, 0, 0, 2) };
 
         assert_eq!(f, 1);
         assert_eq!(t[0], SAINT_MIN);
@@ -20079,7 +20063,7 @@ mod tests {
         let mut sa_c = sa_rust.clone();
 
         let rust_f =
-            renumber_unique_and_nonunique_lms_suffixes_32s(&mut t_rust, &mut sa_rust, 2, 0, 0, 2);
+            unsafe { renumber_unique_and_nonunique_lms_suffixes_32s(&SyncMutPtr::new(&mut t_rust), &SyncMutPtr::new(&mut sa_rust), 2, 0, 0, 2) };
         let c_f = unsafe {
             probe_renumber_unique_and_nonunique_lms_suffixes_32s(
                 t_c.as_mut_ptr(),
@@ -20145,14 +20129,14 @@ mod tests {
         let mut threaded_t = t;
         let mut threaded_sa = sa;
         let mut thread_state = alloc_thread_state(4).unwrap();
-        let single_f = renumber_unique_and_nonunique_lms_suffixes_32s(
-            &mut single_t,
-            &mut single_sa,
+        let single_f = unsafe { renumber_unique_and_nonunique_lms_suffixes_32s(
+            &SyncMutPtr::new(&mut single_t),
+            &SyncMutPtr::new(&mut single_sa),
             m as SaSint,
             0,
             0,
             m as FastSint,
-        );
+        ) };
         let threaded_f = renumber_unique_and_nonunique_lms_suffixes_32s_omp(
             &mut threaded_t,
             &mut threaded_sa,
@@ -20172,7 +20156,7 @@ mod tests {
         let mut l = 2;
         let mut r = 6;
 
-        compact_unique_and_nonunique_lms_suffixes_32s(&mut sa, 2, &mut l, &mut r, 0, 2);
+        unsafe { compact_unique_and_nonunique_lms_suffixes_32s(&SyncMutPtr::new(&mut sa), 2, &mut l, &mut r, 0, 2) };
 
         assert_eq!(l, 2);
         assert_eq!(r, 6);
@@ -20300,7 +20284,7 @@ mod tests {
         let before_t = t.clone();
         let before_sa = sa.clone();
 
-        merge_unique_lms_suffixes_32s(&mut t, &mut sa, 4, 1, 0, 0, 0);
+        unsafe { merge_unique_lms_suffixes_32s(&SyncMutPtr::new(&mut t), &SyncMutPtr::new(&mut sa), 4, 1, 0, 0, 0) };
 
         assert_eq!(t, before_t);
         assert_eq!(sa, before_sa);
@@ -20311,7 +20295,7 @@ mod tests {
         let mut sa = vec![0, 7, 0, 13, 11];
         let before = sa.clone();
 
-        merge_nonunique_lms_suffixes_32s(&mut sa, 4, 1, 0, 0, 0);
+        unsafe { merge_nonunique_lms_suffixes_32s(&SyncMutPtr::new(&mut sa), 4, 1, 0, 0, 0) };
 
         assert_eq!(sa, before);
     }
@@ -20502,8 +20486,8 @@ mod tests {
 
         let mut plcp_single = vec![0; n];
         let mut plcp_threaded = vec![0; n];
-        compute_phi_omp(&sa, &mut plcp_single, n as SaSint, 1);
-        compute_phi_omp(&sa, &mut plcp_threaded, n as SaSint, 4);
+        unsafe { compute_phi_omp(&sa, &mut plcp_single, n as SaSint, 1) };
+        unsafe { compute_phi_omp(&sa, &mut plcp_threaded, n as SaSint, 4) };
         assert_eq!(plcp_threaded, plcp_single);
 
         compute_plcp_omp(&text, &mut plcp_single, n as SaSint, 1);
@@ -21005,7 +20989,8 @@ mod tests {
     #[test]
     fn accumulate_counts_s32_matches_c_dispatch_for_small_bucket_counts() {
         let mut buckets = vec![1, 2, 3, 4, 5, 6, 7, 8];
-        accumulate_counts_s32(&mut buckets, 2, 2, 4);
+        // SAFETY: this test owns the full workspace.
+        unsafe { accumulate_counts_s32(&SyncMutPtr::new(&mut buckets), 0, 2, 2, 4) };
         assert_eq!(buckets, vec![1, 2, 3, 4, 5, 6, 16, 20]);
     }
 
@@ -21014,7 +20999,8 @@ mod tests {
         let mut buckets = vec![
             1, 10, 2, 20, 3, 30, 4, 40, 5, 50, 6, 60, 7, 70, 8, 80, 9, 90,
         ];
-        accumulate_counts_s32(&mut buckets, 2, 2, 9);
+        // SAFETY: this test owns the full workspace.
+        unsafe { accumulate_counts_s32(&SyncMutPtr::new(&mut buckets), 0, 2, 2, 9) };
         assert_eq!(
             buckets,
             vec![1, 10, 2, 20, 3, 30, 4, 40, 5, 50, 6, 60, 7, 70, 8, 80, 45, 450]
@@ -21024,7 +21010,8 @@ mod tests {
     #[test]
     fn accumulate_counts_s32_matches_c_chunked_nine_then_tail_behavior() {
         let mut buckets = (1..=11).collect::<Vec<SaSint>>();
-        accumulate_counts_s32(&mut buckets, 1, 1, 11);
+        // SAFETY: this test owns the full workspace.
+        unsafe { accumulate_counts_s32(&SyncMutPtr::new(&mut buckets), 0, 1, 1, 11) };
         assert_eq!(buckets, vec![1, 2, 3, 4, 5, 6, 7, 8, 45, 10, 66]);
     }
 
@@ -21103,24 +21090,75 @@ mod tests {
 /// runnable on a machine with no C toolchain.
 #[cfg(test)]
 mod omp_scaling_tests {
-    #[test]
-    fn libsais_recursive_workspace_is_disjoint_from_text() {
-        // Issue #6: recursion used overlapping mutable slices for the reduced
-        // text and suffix-array workspace, which Miri's Tree Borrows rejects.
-        let text = [
-            2, 53, 245, 195, 38, 139, 18, 22, 2, 53, 245, 195, 38, 139, 18, 23, 17, 33, 42, 226,
+    // A reduced problem with repeated LMS names exercises recursive workspace.
+    const RECURSIVE_TEXT: [u8; 73] = [
+        2, 53, 245, 195, 38, 139, 18, 22, 2, 53, 245, 195, 38, 139, 18, 23, 17, 33, 42, 226,
             20, 70, 43, 34, 81, 48, 143, 213, 226, 20, 70, 43, 34, 81, 48, 143, 213, 136, 23, 17,
             33, 42, 226, 20, 70, 43, 34, 81, 48, 143, 213, 226, 20, 70, 43, 34, 81, 48, 143, 213,
             136, 163, 0, 76, 9, 136, 163, 0, 49, 9, 5, 75, 239,
-        ];
+    ];
+
+    fn reference_suffix_array(text: &[u8]) -> Vec<i32> {
         let mut expected: Vec<i32> = (0..text.len() as i32).collect();
         expected.sort_by(|&l, &r| text[l as usize..].cmp(&text[r as usize..]));
+        expected
+    }
 
+    #[test]
+    fn libsais_recursive_workspace_is_disjoint_from_text() {
+        let text = RECURSIVE_TEXT;
+        let expected = reference_suffix_array(&text);
+        let expected64: Vec<_> = expected.iter().copied().map(i64::from).collect();
         for fs in [0, 22, 256] {
             let mut sa = vec![0; text.len() + fs];
             assert_eq!(crate::libsais(&text, &mut sa, fs as i32, None), 0);
             assert_eq!(&sa[..text.len()], expected.as_slice(), "fs={fs}");
+
+            let mut sa64 = vec![0; text.len() + fs];
+            let mut text64 = text.map(i64::from);
+            assert_eq!(
+                crate::libsais64::libsais64_long(&mut text64, &mut sa64, 256, fs as i64),
+                0
+            );
+            assert_eq!(&sa64[..text.len()], expected64.as_slice(), "64-bit fs={fs}");
         }
+    }
+
+    #[test]
+    fn libsais16_recursive_workspaces_are_disjoint_from_text() {
+        let text = RECURSIVE_TEXT;
+        let text16 = text.map(u16::from);
+        let expected = reference_suffix_array(&text);
+        let expected64: Vec<_> = expected.iter().copied().map(i64::from).collect();
+        for fs in [0, 22, 256] {
+            let mut sa16 = vec![0; text.len() + fs];
+            assert_eq!(crate::libsais16(&text16, &mut sa16, fs as i32, None), 0);
+            assert_eq!(&sa16[..text.len()], expected.as_slice(), "16-bit fs={fs}");
+
+            let mut sa64 = vec![0; text.len() + fs];
+            assert_eq!(crate::libsais16x64(&text16, &mut sa64, fs as i64, None), 0);
+            assert_eq!(&sa64[..text.len()], expected64.as_slice(), "16x64 fs={fs}");
+        }
+    }
+
+    #[test]
+    fn parallel_inverse_bwt_decodes_disjoint_output_blocks() {
+        let text = b"banana bandana bananas and bands";
+        let mut transformed = [0; 32];
+        let mut result = [0; 32];
+        let mut workspace = [0; 32];
+        let mut samples = [0; 4];
+        assert_eq!(
+            crate::libsais_bwt_aux(text, &mut transformed, &mut workspace, 0, None, 8, &mut samples),
+            0
+        );
+        assert_eq!(
+            crate::libsais_unbwt_aux_omp(
+                &transformed, &mut result, &mut workspace, None, 8, &samples, 2
+            ),
+            0
+        );
+        assert_eq!(&result, text);
     }
 
     /// Repetitive small-alphabet text: the case libsais is built for, and the
@@ -21316,7 +21354,7 @@ mod omp_scaling_tests {
                 expected_name += i32::from(p < 0);
             }
 
-            let name = crate::renumber_lms_suffixes_8u(&mut sa, m as i32, 0, 0, m as isize);
+            let name = unsafe { crate::renumber_lms_suffixes_8u(&crate::SyncMutPtr::new(&mut sa), m as i32, 0, 0, m as isize) };
 
             assert_eq!(name, expected_name, "m={m}");
             assert_eq!(&sa[m..], &expected[..], "m={m}");
