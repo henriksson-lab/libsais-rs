@@ -2,6 +2,13 @@
 
 ## 0.4.0 (unreleased)
 
+* Fix parallel reverse placement when a worker has only one or two
+  suffixes to write. The previous loop could consume stale cache entries
+  and corrupt the suffix array. Workers now place only their counted
+  entries into disjoint bucket ranges.
+* Speed up byte suffix sorting with four-position scans, recursive bucket
+  prefetching and x86-64 SSE2 classification of 64 comparisons at a time.
+  Add an 8 MiB workload to the Rust/C benchmark.
 * Target libsais 2.12.3. Add all ten cyclic BWT and inverse functions,
   including context and threaded entry points. Cyclic primary rows start
   at zero. Existing suffix construction signatures are unchanged.

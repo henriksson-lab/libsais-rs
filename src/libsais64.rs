@@ -326,6 +326,22 @@ fn gather_lms_suffixes_8u(
     };
     let limit = block_start + 3;
 
+    #[cfg(target_arch = "x86_64")]
+    while i >= block_start + 64 && m >= 31 {
+        let end = i + 2;
+        let window: &[u8; 65] = t[end - 65..end].try_into().unwrap();
+        let types = crate::classify_bytes(window, f0);
+        let mut lms = types & !((types << 1) | f0 as u64);
+        while lms != 0 {
+            sa[m as usize] = (end - 1 - lms.trailing_zeros() as usize) as SaSint;
+            m -= 1;
+            lms &= lms - 1;
+        }
+
+        c0 = window[0] as FastSint;
+        f0 = (types >> 63) as usize;
+        i -= 64;
+    }
     while i >= limit && m >= 3 {
         c1 = t[i] as FastSint;
         f1 = usize::from(c1 > (c0 - f0 as FastSint));
@@ -703,8 +719,25 @@ fn count_and_gather_lms_suffixes_8u(
         let mut i = m - 1;
         let limit = omp_block_start + 3;
 
+        #[cfg(target_arch = "x86_64")]
+        while i >= omp_block_start + 63 {
+            let end = i as usize + 2;
+            let window: &[u8; 65] = t[end - 65..end].try_into().unwrap();
+            let types = crate::classify_bytes(window, f0);
+            let mut lms = types & !((types << 1) | f0 as u64);
+            while lms != 0 {
+                sa[(m - omp_block_start) as usize] =
+                    (end - 1 - lms.trailing_zeros() as usize) as SaSint;
+                m -= 1;
+                lms &= lms - 1;
+            }
+            crate::count_byte_pairs(window, types, f0, buckets);
+            c0 = window[0] as FastSint;
+            f0 = (types >> 63) as usize;
+            i -= 64;
+        }
         while i >= limit {
-            let _prefetch_index = i - prefetch_distance;
+            crate::libsais_prefetchr(t.as_ptr().wrapping_offset(i - prefetch_distance));
             c1 = t[i as usize] as FastSint;
             f1 = usize::from(c1 > (c0 - f0 as FastSint));
             sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
@@ -878,27 +911,35 @@ fn count_and_gather_lms_suffixes_32s_4k(
         let limit = omp_block_start + prefetch_distance + 3;
 
         while i >= limit {
-            let _prefetch_index = i - 2 * prefetch_distance;
+            crate::libsais_prefetchr(t.as_ptr().wrapping_offset(i - 2 * prefetch_distance));
+            let near = (i - prefetch_distance) as usize;
+            for &symbol in &t[near - 3..=near] {
+                crate::libsais_prefetchw(
+                    buckets
+                        .as_ptr()
+                        .wrapping_add((symbol as usize).wrapping_mul(4)),
+                );
+            }
             c1 = t[i as usize] as FastSint;
-            f1 = usize::from(c1 > (c0 - f0 as FastSint));
+            f1 = crate::suffix_type(c1, c0, f0);
             sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
             m -= (f1 & !f0) as FastSint;
             buckets[buckets_index4(c0 as usize, f0 + f0 + f1)] += 1;
 
             c0 = t[(i - 1) as usize] as FastSint;
-            f0 = usize::from(c0 > (c1 - f1 as FastSint));
+            f0 = crate::suffix_type(c0, c1, f1);
             sa[(m - omp_block_start) as usize] = i as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index4(c1 as usize, f1 + f1 + f0)] += 1;
 
             c1 = t[(i - 2) as usize] as FastSint;
-            f1 = usize::from(c1 > (c0 - f0 as FastSint));
+            f1 = crate::suffix_type(c1, c0, f0);
             sa[(m - omp_block_start) as usize] = (i - 1) as SaSint;
             m -= (f1 & !f0) as FastSint;
             buckets[buckets_index4(c0 as usize, f0 + f0 + f1)] += 1;
 
             c0 = t[(i - 3) as usize] as FastSint;
-            f0 = usize::from(c0 > (c1 - f1 as FastSint));
+            f0 = crate::suffix_type(c0, c1, f1);
             sa[(m - omp_block_start) as usize] = (i - 2) as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index4(c1 as usize, f1 + f1 + f0)] += 1;
@@ -911,7 +952,7 @@ fn count_and_gather_lms_suffixes_32s_4k(
             c1 = c0;
             c0 = t[i as usize] as FastSint;
             f1 = f0;
-            f0 = usize::from(c0 > (c1 - f1 as FastSint));
+            f0 = crate::suffix_type(c0, c1, f1);
             sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index4(c1 as usize, f1 + f1 + f0)] += 1;
@@ -923,7 +964,7 @@ fn count_and_gather_lms_suffixes_32s_4k(
         } else {
             -1
         };
-        f1 = usize::from(c1 > (c0 - f0 as FastSint));
+        f1 = crate::suffix_type(c1, c0, f0);
         sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
         m -= (f1 & !f0) as FastSint;
         buckets[buckets_index4(c0 as usize, f0 + f0 + f1)] += 1;
@@ -967,27 +1008,35 @@ fn count_and_gather_lms_suffixes_32s_2k(
         let limit = omp_block_start + prefetch_distance + 3;
 
         while i >= limit {
-            let _prefetch_index = i - 2 * prefetch_distance;
+            crate::libsais_prefetchr(t.as_ptr().wrapping_offset(i - 2 * prefetch_distance));
+            let near = (i - prefetch_distance) as usize;
+            for &symbol in &t[near - 3..=near] {
+                crate::libsais_prefetchw(
+                    buckets
+                        .as_ptr()
+                        .wrapping_add((symbol as usize).wrapping_mul(2)),
+                );
+            }
             c1 = t[i as usize] as FastSint;
-            f1 = usize::from(c1 > (c0 - f0 as FastSint));
+            f1 = crate::suffix_type(c1, c0, f0);
             sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
             m -= (f1 & !f0) as FastSint;
             buckets[buckets_index2(c0 as usize, f1 & !f0)] += 1;
 
             c0 = t[(i - 1) as usize] as FastSint;
-            f0 = usize::from(c0 > (c1 - f1 as FastSint));
+            f0 = crate::suffix_type(c0, c1, f1);
             sa[(m - omp_block_start) as usize] = i as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index2(c1 as usize, f0 & !f1)] += 1;
 
             c1 = t[(i - 2) as usize] as FastSint;
-            f1 = usize::from(c1 > (c0 - f0 as FastSint));
+            f1 = crate::suffix_type(c1, c0, f0);
             sa[(m - omp_block_start) as usize] = (i - 1) as SaSint;
             m -= (f1 & !f0) as FastSint;
             buckets[buckets_index2(c0 as usize, f1 & !f0)] += 1;
 
             c0 = t[(i - 3) as usize] as FastSint;
-            f0 = usize::from(c0 > (c1 - f1 as FastSint));
+            f0 = crate::suffix_type(c0, c1, f1);
             sa[(m - omp_block_start) as usize] = (i - 2) as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index2(c1 as usize, f0 & !f1)] += 1;
@@ -1000,7 +1049,7 @@ fn count_and_gather_lms_suffixes_32s_2k(
             c1 = c0;
             c0 = t[i as usize] as FastSint;
             f1 = f0;
-            f0 = usize::from(c0 > (c1 - f1 as FastSint));
+            f0 = crate::suffix_type(c0, c1, f1);
             sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
             m -= (f0 & !f1) as FastSint;
             buckets[buckets_index2(c1 as usize, f0 & !f1)] += 1;
@@ -1012,7 +1061,7 @@ fn count_and_gather_lms_suffixes_32s_2k(
         } else {
             -1
         };
-        f1 = usize::from(c1 > (c0 - f0 as FastSint));
+        f1 = crate::suffix_type(c1, c0, f0);
         sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
         m -= (f1 & !f0) as FastSint;
         buckets[buckets_index2(c0 as usize, f1 & !f0)] += 1;
@@ -1058,26 +1107,33 @@ fn count_and_gather_compacted_lms_suffixes_32s_2k(
         let limit = block_start as FastSint + 3;
 
         while i >= limit {
+            if i >= 67 {
+                crate::libsais_prefetchr(t.as_ptr().wrapping_offset(i - 128));
+                for &v in &t[i as usize - 67..=i as usize - 64] {
+                    let symbol = (v & SAINT_MAX) as usize;
+                    crate::libsais_prefetchw(buckets.as_ptr().wrapping_add(symbol.wrapping_mul(2)));
+                }
+            }
             c1 = t[i as usize] as FastSint;
-            f1 = usize::from(c1 > (c0 - f0 as FastSint));
+            f1 = crate::suffix_type(c1, c0, f0);
             sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
             m -= (f1 & !f0 & usize::from(c0 >= 0)) as FastSint;
             buckets[buckets_index2((c0 as SaSint & SAINT_MAX) as usize, f1 & !f0)] += 1;
 
             c0 = t[(i - 1) as usize] as FastSint;
-            f0 = usize::from(c0 > (c1 - f1 as FastSint));
+            f0 = crate::suffix_type(c0, c1, f1);
             sa[(m - omp_block_start) as usize] = i as SaSint;
             m -= (f0 & !f1 & usize::from(c1 >= 0)) as FastSint;
             buckets[buckets_index2((c1 as SaSint & SAINT_MAX) as usize, f0 & !f1)] += 1;
 
             c1 = t[(i - 2) as usize] as FastSint;
-            f1 = usize::from(c1 > (c0 - f0 as FastSint));
+            f1 = crate::suffix_type(c1, c0, f0);
             sa[(m - omp_block_start) as usize] = (i - 1) as SaSint;
             m -= (f1 & !f0 & usize::from(c0 >= 0)) as FastSint;
             buckets[buckets_index2((c0 as SaSint & SAINT_MAX) as usize, f1 & !f0)] += 1;
 
             c0 = t[(i - 3) as usize] as FastSint;
-            f0 = usize::from(c0 > (c1 - f1 as FastSint));
+            f0 = crate::suffix_type(c0, c1, f1);
             sa[(m - omp_block_start) as usize] = (i - 2) as SaSint;
             m -= (f0 & !f1 & usize::from(c1 >= 0)) as FastSint;
             buckets[buckets_index2((c1 as SaSint & SAINT_MAX) as usize, f0 & !f1)] += 1;
@@ -1090,7 +1146,7 @@ fn count_and_gather_compacted_lms_suffixes_32s_2k(
             c1 = c0;
             c0 = t[i as usize] as FastSint;
             f1 = f0;
-            f0 = usize::from(c0 > (c1 - f1 as FastSint));
+            f0 = crate::suffix_type(c0, c1, f1);
             sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
             m -= (f0 & !f1 & usize::from(c1 >= 0)) as FastSint;
             buckets[buckets_index2((c1 as SaSint & SAINT_MAX) as usize, f0 & !f1)] += 1;
@@ -1102,7 +1158,7 @@ fn count_and_gather_compacted_lms_suffixes_32s_2k(
         } else {
             -1
         };
-        f1 = usize::from(c1 > (c0 - f0 as FastSint));
+        f1 = crate::suffix_type(c1, c0, f0);
         sa[(m - omp_block_start) as usize] = (i + 1) as SaSint;
         m -= (f1 & !f0 & usize::from(c0 >= 0)) as FastSint;
         buckets[buckets_index2((c0 as SaSint & SAINT_MAX) as usize, f1 & !f0)] += 1;
@@ -2092,6 +2148,15 @@ fn radix_sort_lms_suffixes_32s_6k(
     let mut j = omp_block_start + 2 * prefetch_distance + 3;
 
     while i >= j {
+        crate::libsais_prefetchw(sa.as_ptr().wrapping_offset(i - 192));
+        for lane in 0..4 {
+            let far = sa[(i - 128 - lane) as usize] as usize;
+            crate::libsais_prefetchr(t.as_ptr().wrapping_add(far));
+            let near = sa[(i - 64 - lane) as usize] as usize;
+            if let Some(&symbol) = t.get(near) {
+                crate::libsais_prefetchw(induction_bucket.as_ptr().wrapping_add(symbol as usize));
+            }
+        }
         let p0 = sa[i as usize];
         let idx0 = t[p0 as usize] as usize;
         induction_bucket[idx0] -= 1;
@@ -2138,6 +2203,19 @@ fn radix_sort_lms_suffixes_32s_2k(
     let mut j = omp_block_start + 2 * prefetch_distance + 3;
 
     while i >= j {
+        crate::libsais_prefetchw(sa.as_ptr().wrapping_offset(i - 192));
+        for lane in 0..4 {
+            let far = sa[(i - 128 - lane) as usize] as usize;
+            crate::libsais_prefetchr(t.as_ptr().wrapping_add(far));
+            let near = sa[(i - 64 - lane) as usize] as usize;
+            if let Some(&symbol) = t.get(near) {
+                crate::libsais_prefetchw(
+                    induction_bucket
+                        .as_ptr()
+                        .wrapping_add((symbol as usize).wrapping_mul(2)),
+                );
+            }
+        }
         let p0 = sa[i as usize];
         let idx0 = buckets_index2(t[p0 as usize] as usize, 0);
         induction_bucket[idx0] -= 1;
@@ -2537,6 +2615,11 @@ fn radix_sort_lms_suffixes_32s_1k(
     let mut c2 = 0 as FastSint;
 
     while i >= 67 {
+        crate::libsais_prefetchr(t.as_ptr().wrapping_offset(i - 128));
+        for &v in &t[i as usize - 67..=i as usize - 64] {
+            let symbol = (v & SAINT_MAX) as usize;
+            crate::libsais_prefetchw(buckets.as_ptr().wrapping_add(symbol));
+        }
         c1 = t[i as usize] as FastSint;
         f1 = usize::from(c1 > (c0 - f0 as FastSint));
         if (f1 & !f0) != 0 {
@@ -3138,6 +3221,19 @@ fn partial_sorting_scan_left_to_right_32s_1k(
     let mut j = omp_block_start + omp_block_size - 2 * prefetch_distance - 1;
 
     while i < j {
+        // The text is indexed by suffix, then the bucket by symbol.
+        // Fetch the two dependent cache lines one scan interval apart.
+        crate::libsais_prefetchw(sa.as_ptr().wrapping_offset(i + 192));
+        for lane in 0..2 {
+            let far = sa[(i + 128 + lane) as usize].max(1) as usize;
+            crate::libsais_prefetchr(t.as_ptr().wrapping_add(far - 1));
+            let near = sa[(i + 64 + lane) as usize].max(1) as usize;
+            if let Some(&symbol) = t.get(near - 1) {
+                crate::libsais_prefetchw(induction_bucket.as_ptr().wrapping_add(symbol as usize));
+                crate::libsais_prefetchr(t.as_ptr().wrapping_add(near).wrapping_sub(2));
+            }
+        }
+
         let p0 = sa[i as usize];
         sa[i as usize] = p0 & SAINT_MAX;
         if p0 > 0 {
@@ -4673,6 +4769,19 @@ fn partial_sorting_scan_right_to_left_32s_1k(
     let mut j = (start + 2 * prefetch_distance + 1) as isize;
 
     while i >= j {
+        // The text is indexed by suffix, then the bucket by symbol.
+        // Fetch the two dependent cache lines one scan interval apart.
+        crate::libsais_prefetchw(sa.as_ptr().wrapping_offset(i - 192));
+        for lane in 0..2 {
+            let far = sa[(i - 128 - lane) as usize].max(1) as usize;
+            crate::libsais_prefetchr(t.as_ptr().wrapping_add(far - 1));
+            let near = sa[(i - 64 - lane) as usize].max(1) as usize;
+            if let Some(&symbol) = t.get(near - 1) {
+                crate::libsais_prefetchw(induction_bucket.as_ptr().wrapping_add(symbol as usize));
+                crate::libsais_prefetchr(t.as_ptr().wrapping_add(near).wrapping_sub(2));
+            }
+        }
+
         let p0 = sa[i as usize];
         if p0 > 0 {
             sa[i as usize] = 0;
@@ -7017,6 +7126,11 @@ fn renumber_and_mark_distinct_lms_suffixes_32s_1k_omp(
         let mut pdiff = SAINT_MIN;
 
         while i < j {
+            for lane in 0..2 {
+                let suffix = sa_head[i + prefetch_distance + lane] as usize;
+                crate::libsais_prefetchr(t.as_ptr().wrapping_add(suffix));
+                crate::libsais_prefetchw(sam.as_ptr().wrapping_add(suffix >> 1));
+            }
             let q = usize::try_from(sa_head[i]).expect("suffix index must be non-negative");
             let qlen = sam[q >> 1];
             let mut qdiff = SAINT_MIN;

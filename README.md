@@ -5,7 +5,7 @@
 The current development version targets [libsais 2.12.3](https://github.com/IlyaGrebnov/libsais/tree/9dfb327003f4fd62a649ff31e5538e7f7b734cba).
 See [implementation differences](DEVIATIONS.md) and [upstream review](UPSTREAM_BUGS.md).
 
-* 2027-01-01 — **0.4.0 (unreleased)** adds cyclic BWT, reuses 64-bit suffix-array storage for smaller indexes, and checks integer alphabets, transform frequencies and worker counts.
+* 2027-01-01 — **0.4.0 (unreleased)** adds cyclic BWT, reuses 64-bit suffix-array storage for smaller indexes, and checks integer alphabets, transform frequencies and worker counts. See [performance](#performance) for the faster byte sorter.
 * **0.3.0 (unreleased)** fixes unsafe cache placement and mutable aliasing in threaded and recursive code. The placement loop still runs in one pass. The 32-bit and 64-bit parallel PLCP APIs now require callers to guarantee that the input suffix array is an in-bounds permutation. See the [changelog](CHANGELOG.md#030-unreleased) and [issue #7](https://github.com/henriksson-lab/libsais-rs/issues/7).
 * 2026-11-18: 0.2.4 fixes mutable aliasing during suffix-array recursion reported by Miri Tree Borrows ([#6](https://github.com/henriksson-lab/libsais-rs/issues/6)).
 * 2026-08-01: Added CI
@@ -129,7 +129,7 @@ that much each. Three tools, in the order they are useful:
    being a win in wall-clock, so read the cache-miss counters next to it and
    confirm end-to-end with 1.
 
-### Where the time goes
+### Historical arm64 profile
 
 Self time on chr21 (80 MB, forward ++ reverse complement, serial, one arm64
 machine), from `tools/profile.sh`:
@@ -174,9 +174,8 @@ Recorded so they are not retried blind.
   block bound once and hoping the compiler would then elide the per-iteration
   bounds checks in the induce scans: +0.09% instructions, the cost of the
   assertion with none of the benefit.
-- **`-C target-cpu=native` on aarch64.** 1.284 s against 1.285 s. Expected: the
-  code has no SIMD and NEON is already in the aarch64 baseline. It may still
-  matter on x86-64, where the crates.io baseline is SSE2.
+- **`-C target-cpu=native` on aarch64.** 1.284 s against 1.285 s. These runs
+  predate the x86-64 SSE2 classifier. The arm64 classifier remains scalar.
 - **Transparent huge pages for the suffix array.** `MADV_HUGEPAGE` on a 305 MB
   suffix array, Linux arm64, eight paired rounds: median 1.603 s against 1.524 s
   for `MADV_NOHUGEPAGE`, slower in all eight. Measured inside a VM with nested
@@ -225,10 +224,10 @@ Rust and C outputs matched the Rust serial suffix array in every run.
 
 | Implementation | Serial | 4 threads | 8 threads | 16 threads |
 | --- | ---: | ---: | ---: | ---: |
-| Rust 0.4.0 | 7.38 | 4.47 | 4.16 | 3.92 |
-| C 2.12.3 | 6.04 | 3.15 | 3.60 | 9.21 |
+| Rust 0.4.0 | 5.11 | 3.39 | 2.87 | 2.95 |
+| C 2.12.3 | 4.25 | 1.90 | 1.67 | 1.45 |
 
-Shared host load varied. The 16-thread C runs ranged from 3.43 to 9.72 seconds.
+Shared host load varied. The 16-thread C runs ranged from 1.20 to 2.18 seconds.
 Use the command below with `--features upstream-c` for both implementations.
 
 ### Historical Apple Silicon results
@@ -263,24 +262,36 @@ faster than 8 on this machine, which has 12 performance and 4 efficiency cores.
 
 ## Performance
 
-The single-threaded [benchmark](examples/bench_vs_c.rs) compares
-release Rust 0.4.0 with upstream C 2.12.3 on the same host as the
-scaling report. Ratios divide Rust measurements by C measurements.
-The README input is the snapshot immediately before updating the table.
+The single-threaded [benchmark](examples/bench_vs_c.rs) checks the entire
+suffix array against C before timing each workload. These are medians of
+three release runs on CPU 10 of the shared Xeon host above on 2027-01-01.
+Rust used the default x86-64 target and GCC used `-march=native`. Times are
+milliseconds per construction with 32-bit indexes and no extra workspace.
+Ratios divide the median Rust time by the median C time. The README input
+comes from commit `2db79c8`.
 
-```text
-README.md                            len=   13937 iter=200  rust=   0.955 ms  c=   0.622 ms  ratio= 1.54x  rust_rss=    2560 KiB  c_rss=    2240 KiB  rss_ratio= 1.14x
-libsais/src/libsais.c                len=  752816 iter= 10  rust=  35.916 ms  c=  32.566 ms  ratio= 1.10x  rust_rss=    6720 KiB  c_rss=    6080 KiB  rss_ratio= 1.11x
-generated/mixed-1MiB                 len= 1048576 iter= 10  rust=  76.879 ms  c=  46.403 ms  ratio= 1.66x  rust_rss=    8000 KiB  c_rss=    7360 KiB  rss_ratio= 1.09x
-```
+| Input | Rust 0.4.0 | C 2.12.3 | Rust / C | Rust peak KiB | C peak KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `README.md` | 0.743 | 0.423 | 1.76x | 2,560 | 2,240 |
+| `libsais/src/libsais.c` | 28.237 | 18.055 | 1.56x | 6,720 | 6,080 |
+| `generated/mixed-1MiB` | 39.891 | 28.013 | 1.42x | 8,320 | 7,360 |
+| `generated/mixed-8MiB` | 389.724 | 306.135 | 1.27x | 47,040 | 43,200 |
 
-Command used:
+In a separate comparison pinned to CPU 13, we ran the old and new
+binaries on the same 8 MiB mixed file, alternating the order. Median
+construction time fell from 811.3 ms at `2db79c8` to 541.6 ms across
+three runs per build. C took 351.8 ms alongside the new build.
+The largest improvement came from fetching the text and its bucket
+in separate stages during recursive sorting. Rust still trails C.
+
+Reproduce the single-thread measurements with
 
 ```bash
-cargo run --release --features upstream-c --example bench_vs_c
+cargo build --release --features upstream-c --example bench_vs_c
+for run in 1 2 3; do taskset -c 10 target/release/examples/bench_vs_c; done
 ```
 
-These numbers are a local snapshot, not a stability guarantee. Repeated runs can move by a few percent depending on machine, compiler, and system load. RSS is measured as Linux `VmHWM` from separate child processes for the Rust and C implementations.
+Timings vary with machine, compiler and system load. RSS is measured as Linux `VmHWM` from separate child processes for the Rust and C implementations.
 
 ## Citing
 

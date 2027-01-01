@@ -21,8 +21,10 @@ permutation for disjoint scatter writes. See their safety documentation.
 - Here: Rayon schedules logical blocks and caps very large thread requests to limit scratch storage
 
 The byte-input suffix sort uses the available parallelism for zero. Some
-16-bit paths run their partitions sequentially. The Rust implementation
-retains portable kernels where the C release uses specialized vector code.
+16-bit paths run their partitions sequentially. On x86-64, Rust uses
+baseline SSE2 for byte classification and extracting marker bits. Other
+targets keep the scalar implementation of these operations. Upstream C
+also provides additional architecture-specific vector kernels.
 
 ### LIBSAIS-D003: Cyclic transforms
 - Reason: api

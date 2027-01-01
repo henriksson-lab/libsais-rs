@@ -226,6 +226,7 @@ fn main() {
             read_workload("README.md"),
             read_workload("libsais/src/libsais.c"),
             generated_workload("generated/mixed-1MiB", 1 << 20),
+            generated_workload("generated/mixed-8MiB", 8 << 20),
         ]
     } else {
         args.into_iter()
