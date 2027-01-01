@@ -50,7 +50,8 @@
   Widen packed indexes in parallel for large 64-bit outputs. Count
   only newly built Rayon pools in the developer profiler.
 * Fix parallel reverse placement when a worker has only one or two
-  suffixes to write. The previous loop could consume stale cache entries
+  suffixes to write. Present in 0.2.4 and 0.3.0, where it can also write
+  outside of the array. The previous loop could consume stale cache entries
   and corrupt the suffix array. Workers now place only their counted
   entries into disjoint bucket ranges.
 * Speed up byte suffix sorting with four-position scans, recursive bucket

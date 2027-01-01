@@ -3549,11 +3549,9 @@ unsafe fn partial_sorting_scan_left_to_right_8u_block_place(
     let split = 2 * usize::try_from(k).expect("k must be non-negative");
     let (induction_bucket, distinct_names) = buckets.split_at_mut(split);
 
+    let count = usize::try_from(count).expect("count must be non-negative");
     let mut i = 0usize;
-    let mut j = usize::try_from(count)
-        .expect("count must be non-negative")
-        .saturating_sub(1);
-    while i < j {
+    while i + 1 < count {
         let p0 = cache[i].index;
         d += SaSint::from(p0 < 0);
         let v0 = cache[i].symbol as usize;
@@ -3583,8 +3581,7 @@ unsafe fn partial_sorting_scan_left_to_right_8u_block_place(
         i += 2;
     }
 
-    j += 1;
-    while i < j {
+    while i < count {
         let p = cache[i].index;
         d += SaSint::from(p < 0);
         let v = cache[i].symbol as usize;
