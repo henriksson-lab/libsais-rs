@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (unreleased)
+## 0.4.0 (2027-01-02)
 
 * Fix a panic on short valid texts in the byte functions. In texts of length
   4k + 1 where every second symbol is a local minimum, such as `CACAC`, the
@@ -68,7 +68,7 @@
   and write inverse BWT byte pairs in big-endian order on all targets.
 * Update the development C probes for the new cache and thread arguments.
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2027-01-01)
 
 ### Changed
 
