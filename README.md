@@ -224,18 +224,19 @@ Rust and C outputs matched the Rust serial suffix array in every run.
 
 | Implementation | Serial | 4 threads | 8 threads | 16 threads |
 | --- | ---: | ---: | ---: | ---: |
-| Rust 0.4.0 | 4.34 | 2.64 | 2.06 | 2.15 |
-| C 2.12.3 | 3.75 | 1.80 | 1.37 | 1.20 |
+| Rust 0.4.0 | 4.42 | 2.20 | 1.74 | 1.67 |
+| C 2.12.3 | 4.10 | 1.84 | 1.36 | 1.20 |
 
-In a separate eight-thread comparison pinned to CPUs 16–23, we ran
-three pairs of release builds, reversing the order in the middle pair.
-Median Rust time fell from 3.19 s at `326cb8b` to 2.17 s, a 32% reduction.
-Every run checked the full suffix array. Host load varied between runs.
+Eight-thread runs ranged from 1.71 to 1.90 s for Rust and 1.33 to 1.37 s
+for C. The serial runs varied more, from 4.04 to 4.46 s for Rust and
+3.70 to 4.66 s for C. These measurements include host contention.
 
-The parallel byte sorter checks groups of slots for empty positions.
-During the final forward pass it uses bucket heads to skip long occupied
-runs. For 64-bit output, it widens disjoint ranges of packed indexes in
-parallel, reusing the output buffer.
+The byte sorter gathers suffixes directly into the tail while other
+workers clear the prefix. It resolves sparse ties by comparing subsequent
+names within a bounded work budget. On this fixture that lets the sorter
+finish a level with 1,411,148 suffixes without further recursion.
+The final integer scan uses a 64-bit mask to skip inactive cache entries.
+For 64-bit output, workers widen disjoint ranges of packed indexes in place.
 
 To reproduce the table on Linux with the upstream checkout in place, run
 
@@ -281,25 +282,18 @@ faster than 8 on this machine, which has 12 performance and 4 efficiency cores.
 
 The single-threaded [benchmark](examples/bench_vs_c.rs) checks the entire
 suffix array against C before timing each workload. These are medians of
-three release runs at `326cb8b` on CPU 10 of the shared Xeon host above on 2027-01-01.
+three release runs on CPU 10 of the shared Xeon host above on 2027-01-01.
 Rust used the default x86-64 target and GCC used `-march=native`. Times are
 milliseconds per construction with 32-bit indexes and no extra workspace.
 Ratios divide the median Rust time by the median C time. The README input
-comes from commit `2db79c8`.
+comes from commit `3723add`.
 
 | Input | Rust 0.4.0 | C 2.12.3 | Rust / C | Rust peak KiB | C peak KiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `README.md` | 0.743 | 0.423 | 1.76x | 2,560 | 2,240 |
-| `libsais/src/libsais.c` | 28.237 | 18.055 | 1.56x | 6,720 | 6,080 |
-| `generated/mixed-1MiB` | 39.891 | 28.013 | 1.42x | 8,320 | 7,360 |
-| `generated/mixed-8MiB` | 389.724 | 306.135 | 1.27x | 47,040 | 43,200 |
-
-In a separate comparison pinned to CPU 13, we ran the old and new
-binaries on the same 8 MiB mixed file, alternating the order. Median
-construction time fell from 811.3 ms at `2db79c8` to 541.6 ms across
-three runs per build. C took 351.8 ms alongside the new build.
-The largest improvement came from fetching the text and its bucket
-in separate stages during recursive sorting. Rust still trails C.
+| `README.md` | 0.604 | 0.413 | 1.46x | 2,560 | 2,240 |
+| `libsais/src/libsais.c` | 24.434 | 17.590 | 1.39x | 6,720 | 6,080 |
+| `generated/mixed-1MiB` | 33.657 | 24.762 | 1.36x | 7,680 | 7,360 |
+| `generated/mixed-8MiB` | 332.415 | 266.680 | 1.25x | 43,520 | 43,200 |
 
 Reproduce the single-thread measurements with
 

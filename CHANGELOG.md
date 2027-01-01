@@ -2,6 +2,11 @@
 
 ## 0.4.0 (unreleased)
 
+* Resolve sparse ties before recursing in the 32-bit core. Skip inactive
+  cache entries during final induction and share the forward and reverse
+  scan logic. Gather byte suffixes into disjoint output slices while
+  clearing the workspace in parallel.
+
 * Speed up parallel induction by checking groups of suffix slots and
   using bucket heads to find long blocks. Prefetch symbols during
   recursive sorting and merge worker counts directly into the last row.
