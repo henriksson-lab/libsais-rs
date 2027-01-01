@@ -2,8 +2,8 @@
 
 - Format: 1
 - Upstream: libsais 2.12.3, commit 9dfb327003f4fd62a649ff31e5538e7f7b734cba
-- Audited: 2027-01-01, 2 rounds
-- Not covered: exhaustive instruction-level comparison, big-endian execution, inputs above 2 GiB
+- Audited: 2027-01-01, 2 rounds of the whole C source
+- Not covered: big-endian execution, ARM vector code, inputs above 2 GiB, `LIBSAIS_OPENMP` builds with other compilers than GCC
 
 ### LIBSAIS-D001: Slice-based interface
 - Reason: safety
@@ -11,8 +11,8 @@
 - Upstream: buffers and lengths are passed separately and several operations allow overlapping input and output
 - Here: slices determine lengths and transforms take distinct input and output slices
 
-The raw parallel byte and integer PLCP functions require an in-bounds
-permutation for disjoint scatter writes. See their safety documentation.
+If memory for the buckets runs out, the process aborts, as is usual in Rust;
+upstream returns -2.
 
 ### LIBSAIS-D002: Parallel scheduling
 - Reason: portability
@@ -79,3 +79,9 @@ and selects a scan based on the number of sign changes.
 - Output: none
 - Upstream: a table that does not match the input is used unchecked in single-threaded calls; the README states that it must match
 - Here: a table that does not match returns -1
+
+### LIBSAIS-D007: The 16-bit functions use the integer code of the 8-bit ones
+- Reason: performance
+- Output: none
+- Upstream: each source file has its own copy of the functions that sort the reduced text
+- Here: `libsais16` calls those of `libsais`, and `libsais16x64` those of `libsais64`

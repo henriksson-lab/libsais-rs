@@ -2,6 +2,30 @@
 
 ## 0.4.0 (unreleased)
 
+* Fix a panic on short valid texts in the byte functions. In texts of length
+  4k + 1 where every second symbol is a local minimum, such as `CACAC`, the
+  scan for LMS suffixes read the first four symbols twice. Present since the
+  first version.
+* Fix panics in the multithreaded 16-bit functions for texts of 65,536
+  symbols or more, and in the 16-bit integer functions for texts shorter than
+  seven symbols. The 16-bit modules no longer have their own integer code but
+  share that of the 8-bit ones, which also makes them faster.
+* Fix a panic in the multithreaded BWT with auxiliary indexes when one symbol
+  fills the worker caches, and truncation of 64-bit alphabet sizes above 2^31.
+* Fix overlapping mutable slices in the recursion, found with Miri.
+* The parallel PLCP functions are safe again. They check each suffix as they
+  write, and return -1 if one is out of range or occurs twice. This check and
+  that of the LCP functions are now part of the main loop, so that they no
+  longer need a pass or memory of their own.
+* Return -1 instead of panicking for texts that are too long for the index
+  type, and for short buffers in the 16-bit BWT with auxiliary indexes.
+* The parallel PLCP, LCP and inverse BWT functions use only the requested
+  number of threads. The 64-bit BWT and integer functions sort in the memory
+  of the caller instead of allocating their own.
+* Check the bounds of all writes that workers make to shared arrays.
+* Test all public functions against their definitions, without the C library
+  (`tests/definitions.rs`).
+
 * Track filled byte buckets during reverse suffix sorting to skip a
   clearing pass. For blocks of bytes in 0..=3, count symbol and type
   combinations with POPCNT on x86-64 when available.

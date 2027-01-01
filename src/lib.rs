@@ -64,24 +64,14 @@ fn matches_histogram<T: Copy + Into<usize>, I: Copy + TryInto<usize>>(
         .all(|(&expected, &actual)| actual.try_into().ok() == Some(expected))
 }
 
-// Missing destinations would leave old output values in the phi table.
-fn is_permutation<I: Copy + TryInto<usize>>(sa: &[I]) -> bool {
-    let mut seen = vec![0u64; sa.len().div_ceil(64)];
-    for &v in sa {
-        let Ok(index) = v.try_into() else {
-            return false;
-        };
-        if index >= sa.len() {
-            return false;
-        }
-        let mask = 1u64 << (index % 64);
-        let word = &mut seen[index / 64];
-        if *word & mask != 0 {
-            return false;
-        }
-        *word |= mask;
-    }
-    true
+/// Whether `0 <= symbol < k` for all symbols. Folds instead of stopping at the
+/// first bad symbol, so that it is vectorized and its cost is negligible.
+fn symbols_are_below<I: Copy + Ord + Default>(t: &[I], k: I) -> bool {
+    let zero = I::default();
+    let (low, high) = t
+        .iter()
+        .fold((zero, zero), |(low, high), &c| (low.min(c), high.max(c)));
+    low == zero && high < k
 }
 
 // Match a 16-byte block at a time as in 2.12.3, using bounded slices
@@ -535,10 +525,9 @@ fn count_zero_marked_suffixes(
 }
 
 /// # Safety
-/// All selected symbols must be in bounds for the suffix array, and the
-/// caller must have exclusive access to their destinations.
+/// The caller must have exclusive access to their destinations.
 unsafe fn place_cached_suffixes(
-    sa: *mut SaSint,
+    sa: crate::SyncMutPtr<'_, SaSint>,
     cache: &[ThreadCache],
     block_start: FastSint,
     block_size: FastSint,
@@ -553,14 +542,16 @@ unsafe fn place_cached_suffixes(
 
     for entry in entries {
         let slot = usize::try_from(entry.symbol).expect("cache symbol must be non-negative");
-        unsafe { *sa.add(slot) = entry.index };
+        unsafe { sa.write(slot, entry.index) };
     }
 }
 
 /// # Safety
-/// Every nonnegative symbol must identify an in-bounds writable SA slot,
-/// and no other worker may access those slots during this call.
-unsafe fn compact_and_place_cached_suffixes(sa: *mut SaSint, cache: &mut [ThreadCache]) {
+/// No other worker may access the slots named by nonnegative symbols.
+unsafe fn compact_and_place_cached_suffixes(
+    sa: crate::SyncMutPtr<'_, SaSint>,
+    cache: &mut [ThreadCache],
+) {
     let mut write = 0;
     for read in 0..cache.len() {
         let entry = cache[read];
@@ -568,7 +559,7 @@ unsafe fn compact_and_place_cached_suffixes(sa: *mut SaSint, cache: &mut [Thread
             // SAFETY: write never advances past read, and the caller owns the destination.
             unsafe {
                 *cache.get_unchecked_mut(write) = entry;
-                *sa.add(entry.symbol as usize) = entry.index;
+                sa.write(entry.symbol as usize, entry.index);
             }
             write += 1;
         }
@@ -746,7 +737,6 @@ fn gather_lms_suffixes_8u(
     let Some(mut i) = (block_start + block_size).checked_sub(2) else {
         return;
     };
-    let limit = block_start + 3;
 
     // Upstream uses a prefetch distance of 256 in this gather loop.
     let prefetch_distance = 256isize;
@@ -767,45 +757,41 @@ fn gather_lms_suffixes_8u(
         f0 = (types >> 63) as usize;
         i -= 64;
     }
+    // Signed, as it ends at -1 in the first block.
+    let mut i = i as isize;
+    let limit = (block_start + 3) as isize;
     while i >= limit && m >= 3 {
-        libsais_prefetchr(t_ptr.wrapping_offset(i as isize - prefetch_distance));
-        c1 = t[i] as FastSint;
+        libsais_prefetchr(t_ptr.wrapping_offset(i - prefetch_distance));
+        c1 = t[i as usize] as FastSint;
         f1 = usize::from(c1 > (c0 - f0 as FastSint));
         sa[m as usize] = (i + 1) as SaSint;
         m -= (f1 & !f0) as FastSint;
 
-        c0 = t[i - 1] as FastSint;
+        c0 = t[(i - 1) as usize] as FastSint;
         f0 = usize::from(c0 > (c1 - f1 as FastSint));
         sa[m as usize] = i as SaSint;
         m -= (f0 & !f1) as FastSint;
 
-        c1 = t[i - 2] as FastSint;
+        c1 = t[(i - 2) as usize] as FastSint;
         f1 = usize::from(c1 > (c0 - f0 as FastSint));
         sa[m as usize] = (i - 1) as SaSint;
         m -= (f1 & !f0) as FastSint;
 
-        c0 = t[i - 3] as FastSint;
+        c0 = t[(i - 3) as usize] as FastSint;
         f0 = usize::from(c0 > (c1 - f1 as FastSint));
         sa[m as usize] = (i - 2) as SaSint;
         m -= (f0 & !f1) as FastSint;
 
-        if i < 4 {
-            break;
-        }
         i -= 4;
     }
 
-    let tail_limit = limit - 3;
-    while i >= tail_limit && m >= 0 {
+    while i >= block_start as isize && m >= 0 {
         c1 = c0;
-        c0 = t[i] as FastSint;
+        c0 = t[i as usize] as FastSint;
         f1 = f0;
         f0 = usize::from(c0 > (c1 - f1 as FastSint));
         sa[m as usize] = (i + 1) as SaSint;
         m -= (f0 & !f1) as FastSint;
-        if i == 0 {
-            break;
-        }
         i -= 1;
     }
 
@@ -2230,7 +2216,7 @@ fn count_suffixes_32s(t: &[SaSint], n: SaSint, k: SaSint, buckets: &mut [SaSint]
     buckets[..k_usize].fill(0);
 
     let mut i = 0usize;
-    let mut j = n_usize.saturating_sub(7);
+    let j = n_usize.saturating_sub(7);
     while i < j {
         buckets[t[i] as usize] += 1;
         buckets[t[i + 1] as usize] += 1;
@@ -2243,8 +2229,7 @@ fn count_suffixes_32s(t: &[SaSint], n: SaSint, k: SaSint, buckets: &mut [SaSint]
         i += 8;
     }
 
-    j += 7;
-    while i < j {
+    while i < n_usize {
         buckets[t[i] as usize] += 1;
         i += 1;
     }
@@ -2907,7 +2892,7 @@ fn radix_sort_lms_suffixes_32s_6k_block_omp(
                 // SAFETY: per-thread sa writes go to distinct symbol-indexed positions.
                 unsafe {
                     place_cached_suffixes(
-                        sa_ptr.as_ptr(),
+                        sa_ptr,
                         &cache_ro[omp_block_start..],
                         0,
                         omp_block_size as FastSint,
@@ -2982,7 +2967,7 @@ fn radix_sort_lms_suffixes_32s_2k_block_omp(
                 // SAFETY: per-thread sa writes go to distinct symbol-indexed positions.
                 unsafe {
                     place_cached_suffixes(
-                        sa_ptr.as_ptr(),
+                        sa_ptr,
                         &cache_ro[omp_block_start..],
                         0,
                         omp_block_size as FastSint,
@@ -3577,8 +3562,11 @@ fn partial_sorting_scan_left_to_right_8u_omp(
         if sa[block_start] == 0 {
             block_start += 1;
         } else {
-            let mut block_max_end =
-                block_start + threads_usize * (cache_limit(threads_usize) - 16 * threads_usize);
+            let mut block_max_end = block_start
+                + threads_usize
+                    * cache_limit(threads_usize)
+                        .saturating_sub(16 * threads_usize)
+                        .max(1);
             if block_max_end > left_suffixes_count {
                 block_max_end = left_suffixes_count;
             }
@@ -5084,8 +5072,12 @@ fn partial_sorting_scan_right_to_left_8u_omp(
             }
             block_start -= 1;
         } else {
-            let mut block_max_end = block_start
-                .saturating_sub(threads_usize * (cache_limit(threads_usize) - 16 * threads_usize));
+            let mut block_max_end = block_start.saturating_sub(
+                threads_usize
+                    * cache_limit(threads_usize)
+                        .saturating_sub(16 * threads_usize)
+                        .max(1),
+            );
             if block_max_end + 1 < scan_start_usize {
                 block_max_end = scan_start_usize.saturating_sub(1);
             }
@@ -5169,8 +5161,12 @@ fn partial_gsa_scan_right_to_left_8u_omp(
             }
             block_start -= 1;
         } else {
-            let mut block_max_end = block_start
-                .saturating_sub(threads_usize * (cache_limit(threads_usize) - 16 * threads_usize));
+            let mut block_max_end = block_start.saturating_sub(
+                threads_usize
+                    * cache_limit(threads_usize)
+                        .saturating_sub(16 * threads_usize)
+                        .max(1),
+            );
             if block_max_end + 1 < scan_start_usize {
                 block_max_end = scan_start_usize.saturating_sub(1);
             }
@@ -5820,7 +5816,7 @@ fn partial_sorting_scan_right_to_left_32s_6k_block_omp(
                 // computed during block_sort so threads produce disjoint sa indices.
                 unsafe {
                     place_cached_suffixes(
-                        sa_ptr.as_ptr(),
+                        sa_ptr,
                         &cache_ro[cache_start..],
                         0,
                         omp_block_size as FastSint,
@@ -5926,7 +5922,7 @@ fn partial_sorting_scan_right_to_left_32s_4k_block_omp(
                 let end = omp_block_start + omp_block_size;
                 unsafe {
                     let cache = cache_ptr.slice_mut(omp_block_start..end);
-                    compact_and_place_cached_suffixes(sa_ptr.as_ptr(), cache);
+                    compact_and_place_cached_suffixes(sa_ptr, cache);
                 }
             }
         });
@@ -6014,7 +6010,7 @@ fn partial_sorting_scan_right_to_left_32s_1k_block_omp(
                 let end = omp_block_start + omp_block_size;
                 unsafe {
                     let cache = cache_ptr.slice_mut(omp_block_start..end);
-                    compact_and_place_cached_suffixes(sa_ptr.as_ptr(), cache);
+                    compact_and_place_cached_suffixes(sa_ptr, cache);
                 }
             }
         });
@@ -6299,7 +6295,7 @@ fn partial_sorting_scan_left_to_right_32s_6k_block_omp(
                 // SAFETY: per-thread sa writes go to distinct symbol-indexed positions.
                 unsafe {
                     place_cached_suffixes(
-                        sa_ptr.as_ptr(),
+                        sa_ptr,
                         &cache_ro[omp_thread_num * omp_block_stride..],
                         0,
                         omp_block_size as FastSint,
@@ -6401,7 +6397,7 @@ fn partial_sorting_scan_left_to_right_32s_4k_block_omp(
                 let end = omp_block_start + omp_block_size;
                 unsafe {
                     let cache = cache_ptr.slice_mut(omp_block_start..end);
-                    compact_and_place_cached_suffixes(sa_ptr.as_ptr(), cache);
+                    compact_and_place_cached_suffixes(sa_ptr, cache);
                 }
             }
         });
@@ -6488,7 +6484,7 @@ fn partial_sorting_scan_left_to_right_32s_1k_block_omp(
                 let end = omp_block_start + omp_block_size;
                 unsafe {
                     let cache = cache_ptr.slice_mut(omp_block_start..end);
-                    compact_and_place_cached_suffixes(sa_ptr.as_ptr(), cache);
+                    compact_and_place_cached_suffixes(sa_ptr, cache);
                 }
             }
         });
@@ -9374,7 +9370,10 @@ fn final_bwt_scan_left_to_right_8u_omp(
                 .expect("threads must be non-negative")
                 .min(thread_state.len())
                 .max(1);
-            let max_span = threads_usize * (cache_limit(threads_usize) - 16 * threads_usize);
+            let max_span = threads_usize
+                * cache_limit(threads_usize)
+                    .saturating_sub(16 * threads_usize)
+                    .max(1);
             let block_max_end = (block_start + max_span).min(n_usize);
             let block_end = forward_block_end(
                 sa,
@@ -9448,7 +9447,10 @@ fn final_bwt_aux_scan_left_to_right_8u_omp(
                 .expect("threads must be non-negative")
                 .min(thread_state.len())
                 .max(1);
-            let max_span = threads_usize * (cache_limit(threads_usize) - 16 * threads_usize);
+            let max_span = threads_usize
+                * cache_limit(threads_usize)
+                    .saturating_sub(16 * threads_usize)
+                    .max(1);
             let block_max_end = (block_start + max_span).min(n_usize);
             let block_end = forward_block_end(
                 sa,
@@ -9520,7 +9522,10 @@ fn final_sorting_scan_left_to_right_8u_omp(
                 .expect("threads must be non-negative")
                 .min(thread_state.len())
                 .max(1);
-            let max_span = threads_usize * (cache_limit(threads_usize) - 16 * threads_usize);
+            let max_span = threads_usize
+                * cache_limit(threads_usize)
+                    .saturating_sub(16 * threads_usize)
+                    .max(1);
             let block_max_end = (block_start + max_span).min(n_usize);
             let block_end = forward_block_end(
                 sa,
@@ -10701,7 +10706,7 @@ fn final_bwt_aux_scan_right_to_left_8u_omp(
                 .min(thread_state.len())
                 .max(1);
             let max_back =
-                threads_usize * (cache_limit(threads_usize).saturating_sub(16 * threads_usize) / 2);
+                threads_usize * (cache_limit(threads_usize).saturating_sub(32 * threads_usize) / 2);
             let block_max_end = block_start.saturating_sub(max_back);
             let block_end = block_start - occupied_run::<true>(&sa[block_max_end..block_start]);
             let size = block_start - block_end + 1;
@@ -12182,7 +12187,7 @@ fn libsais_main_32s_recursion(
             unsafe {
                 let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
                 let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                 initialize_buckets_for_radix_and_partial_sorting_32s_4k(
                     t,
                     k,
@@ -12330,7 +12335,7 @@ fn libsais_main_32s_recursion(
             unsafe {
                 let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
                 let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                 initialize_buckets_for_lms_suffixes_radix_sort_32s_2k(
                     t,
                     k,
@@ -12354,7 +12359,7 @@ fn libsais_main_32s_recursion(
                 let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
                 initialize_buckets_start_and_end_32s_2k(k, buckets);
                 let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-                let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+                let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
                 induce_partial_order_32s_2k_omp(t, sa, n, k, buckets, threads, thread_state);
             }
 
@@ -12436,7 +12441,7 @@ fn libsais_main_32s_recursion(
             let buckets = std::slice::from_raw_parts_mut(buckets_ptr, need);
             initialize_buckets_start_and_end_32s_2k(k, buckets);
             let t = std::slice::from_raw_parts_mut(t_ptr, n_usize);
-            let sa = std::slice::from_raw_parts_mut(sa_ptr, total_len);
+            let sa = std::slice::from_raw_parts_mut(sa_ptr, sa_prefix_len);
             induce_final_order_32s_2k(t, sa, n, k, buckets, threads, thread_state);
         }
 
@@ -12609,6 +12614,27 @@ fn libsais_main_32s_entry(
     )
 }
 
+/// Sort the reduced text of a 16-bit input. Upstream has its own copy of the
+/// integer functions in each file; here the modules share one.
+pub(crate) fn sort_reduced_text(
+    t: &mut [SaSint],
+    sa: &mut [SaSint],
+    k: SaSint,
+    fs: SaSint,
+    threads: SaSint,
+) -> SaSint {
+    let mut thread_state = if threads > 1 {
+        match alloc_for_input(threads, t.len(), 1) {
+            Some(thread_state) => thread_state,
+            None => return -2,
+        }
+    } else {
+        Vec::new()
+    };
+    let n = t.len() as SaSint;
+    libsais_main_32s_entry(t, sa, n, k, fs, threads, &mut thread_state)
+}
+
 fn libsais_main_8u(
     t: &[u8],
     sa: &mut [SaSint],
@@ -12767,7 +12793,7 @@ fn libsais_main(
     }
 }
 
-fn libsais_main_int(
+pub(crate) fn libsais_main_int(
     t: &mut [SaSint],
     sa: &mut [SaSint],
     k: SaSint,
@@ -12944,6 +12970,9 @@ pub fn libsais_upstream_c_omp(
 /// # Returns
 /// 0 if no error occurred, -1 or -2 otherwise.
 pub fn libsais(t: &[u8], sa: &mut [SaSint], fs: SaSint, freq: Option<&mut [SaSint]>) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     if fs < 0
         || sa.len()
             < t.len()
@@ -12986,6 +13015,9 @@ pub fn libsais(t: &[u8], sa: &mut [SaSint], fs: SaSint, freq: Option<&mut [SaSin
 /// # Returns
 /// 0 if no error occurred, -1 or -2 otherwise.
 pub fn libsais_gsa(t: &[u8], sa: &mut [SaSint], fs: SaSint, freq: Option<&mut [SaSint]>) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     if fs < 0
         || sa.len()
             < t.len()
@@ -13033,7 +13065,10 @@ pub fn libsais_gsa(t: &[u8], sa: &mut [SaSint], fs: SaSint, freq: Option<&mut [S
 /// # Returns
 /// 0 if no error occurred, -1 or -2 otherwise.
 pub fn libsais_int(t: &mut [SaSint], sa: &mut [SaSint], k: SaSint, fs: SaSint) -> SaSint {
-    if t.len() > 1 && (k <= 0 || t.iter().any(|&value| value < 0 || value >= k)) {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
+    if t.len() > 1 && (k <= 0 || !crate::symbols_are_below(t, k)) {
         return -1;
     }
     if fs < 0
@@ -13073,6 +13108,9 @@ pub fn libsais_ctx(
     fs: SaSint,
     freq: Option<&mut [SaSint]>,
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     if fs < 0
         || sa.len()
             < t.len()
@@ -13122,6 +13160,9 @@ pub fn libsais_gsa_ctx(
     fs: SaSint,
     freq: Option<&mut [SaSint]>,
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     if fs < 0
         || sa.len()
             < t.len()
@@ -13261,6 +13302,9 @@ pub fn libsais_bwt(
     fs: SaSint,
     freq: Option<&mut [SaSint]>,
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     if fs < 0
         || u.len() < t.len()
         || a.len()
@@ -13328,6 +13372,9 @@ pub fn libsais_bwt_aux(
     r: SaSint,
     i: &mut [SaSint],
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     let n = t.len();
     if fs < 0
         || r < 2
@@ -13399,6 +13446,9 @@ pub fn libsais_bwt_ctx(
     fs: SaSint,
     freq: Option<&mut [SaSint]>,
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     if fs < 0
         || u.len() < t.len()
         || a.len()
@@ -13473,6 +13523,9 @@ pub fn libsais_bwt_aux_ctx(
     r: SaSint,
     i: &mut [SaSint],
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     let n = t.len();
     if fs < 0
         || r < 2
@@ -13677,7 +13730,7 @@ pub fn libsais_int_omp(
     if fs < 0 || sa.len() < t.len().saturating_add(fs as usize) || t.len() > SaSint::MAX as usize {
         return -1;
     }
-    if t.len() > 1 && (k <= 0 || t.iter().any(|&value| value < 0 || value >= k)) {
+    if t.len() > 1 && (k <= 0 || !crate::symbols_are_below(t, k)) {
         return -1;
     }
     if threads < 0 {
@@ -13714,6 +13767,9 @@ pub fn libsais_bwt_omp(
     freq: Option<&mut [SaSint]>,
     threads: SaSint,
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     let n = t.len();
     if threads < 0
         || fs < 0
@@ -13784,6 +13840,9 @@ pub fn libsais_bwt_aux_omp(
     i: &mut [SaSint],
     threads: SaSint,
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     let n = t.len();
     if threads < 0
         || fs < 0
@@ -13846,7 +13905,7 @@ fn compute_phi(
     n: SaSint,
     omp_block_start: FastSint,
     omp_block_size: FastSint,
-) {
+) -> bool {
     let start = usize::try_from(omp_block_start).expect("omp_block_start must be non-negative");
     let size = usize::try_from(omp_block_size).expect("omp_block_size must be non-negative");
     let end = start + size;
@@ -13860,86 +13919,100 @@ fn compute_phi(
 
     let fast_end = omp_block_start + omp_block_size - 64 - 3;
     while (i as FastSint) < fast_end {
-        plcp[usize::try_from(sa[i]).expect("suffix index must be non-negative")] = k;
+        let Some(slot) = usize::try_from(sa[i])
+            .ok()
+            .and_then(|index| plcp.get_mut(index))
+        else {
+            return false;
+        };
+        *slot = k;
         k = sa[i];
-        plcp[usize::try_from(sa[i + 1]).expect("suffix index must be non-negative")] = k;
+        let Some(slot) = usize::try_from(sa[i + 1])
+            .ok()
+            .and_then(|index| plcp.get_mut(index))
+        else {
+            return false;
+        };
+        *slot = k;
         k = sa[i + 1];
-        plcp[usize::try_from(sa[i + 2]).expect("suffix index must be non-negative")] = k;
+        let Some(slot) = usize::try_from(sa[i + 2])
+            .ok()
+            .and_then(|index| plcp.get_mut(index))
+        else {
+            return false;
+        };
+        *slot = k;
         k = sa[i + 2];
-        plcp[usize::try_from(sa[i + 3]).expect("suffix index must be non-negative")] = k;
+        let Some(slot) = usize::try_from(sa[i + 3])
+            .ok()
+            .and_then(|index| plcp.get_mut(index))
+        else {
+            return false;
+        };
+        *slot = k;
         k = sa[i + 3];
         i += 4;
     }
 
     while i < end.min(n_usize) {
-        plcp[usize::try_from(sa[i]).expect("suffix index must be non-negative")] = k;
+        let Some(slot) = usize::try_from(sa[i])
+            .ok()
+            .and_then(|index| plcp.get_mut(index))
+        else {
+            return false;
+        };
+        *slot = k;
         k = sa[i];
         i += 1;
     }
+    true
 }
 
-/// Internal helper: compute phi (OpenMP variant).
-/// # Safety
-/// For a parallel scatter, the first `n` suffixes must be a permutation of
-/// `0..n`, and the destination must contain at least `n` slots.
-unsafe fn compute_phi_omp(sa: &[SaSint], plcp: &mut [SaSint], n: SaSint, threads: SaSint) {
-    if threads == 1 || n < 65_536 {
-        compute_phi(sa, plcp, n, 0, n as FastSint);
-        return;
+/// Internal helper: compute phi (OpenMP variant). False if a suffix is out of
+/// range. The stores are relaxed atomics, which cost the same as plain ones, so
+/// that an array holding a suffix twice cannot cause a data race.
+fn compute_phi_omp(sa: &[SaSint], plcp: &mut [SaSint], n: SaSint, threads: SaSint) -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
+
+    // The alignments differ on some 32-bit targets.
+    let same_layout = std::mem::align_of::<AtomicI32>() == std::mem::align_of::<SaSint>();
+    if threads == 1 || n < 65_536 || !same_layout {
+        return compute_phi(sa, plcp, n, 0, n as FastSint);
     }
 
-    let threads_usize = usize::try_from(threads).expect("threads must be non-negative");
-    let block_stride = ((n as FastSint) / (threads as FastSint)) & !15;
-    let plcp = SyncMutPtr::new(plcp);
     let n_usize = usize::try_from(n).expect("n must be non-negative");
+    let threads_usize = usize::try_from(threads).expect("threads must be non-negative");
+    let block_stride = (n_usize / threads_usize) & !15;
+    let sa = &sa[..n_usize];
+    let plcp = &mut plcp[..n_usize];
+    // SAFETY: same size and alignment, and the exclusive borrow is held for as
+    // long as the shared view of it.
+    let plcp = unsafe { &*(std::ptr::from_mut(plcp) as *const [AtomicI32]) };
+    let valid = AtomicBool::new(true);
 
-    for_each_thread(threads_usize, |thread| {
-        let block_start = thread as FastSint * block_stride;
-        let block_size = if thread + 1 < threads_usize {
-            block_stride
-        } else {
-            n as FastSint - block_start
-        };
-        let start = usize::try_from(block_start).expect("omp_block_start must be non-negative");
-        let size = usize::try_from(block_size).expect("omp_block_size must be non-negative");
-        let end = start + size;
-        let mut i = start;
-        let mut k = if block_start > 0 { sa[start - 1] } else { n };
-        let plcp_ptr = plcp.as_ptr();
-
-        let fast_end = block_start + block_size - 64 - 3;
-        while (i as FastSint) < fast_end {
-            unsafe {
-                // SA is a suffix-array permutation, so each thread writes a disjoint PLCP slot.
-                *plcp_ptr.add(usize::try_from(sa[i]).expect("suffix index must be non-negative")) =
-                    k;
-                k = sa[i];
-                *plcp_ptr
-                    .add(usize::try_from(sa[i + 1]).expect("suffix index must be non-negative")) =
-                    k;
-                k = sa[i + 1];
-                *plcp_ptr
-                    .add(usize::try_from(sa[i + 2]).expect("suffix index must be non-negative")) =
-                    k;
-                k = sa[i + 2];
-                *plcp_ptr
-                    .add(usize::try_from(sa[i + 3]).expect("suffix index must be non-negative")) =
-                    k;
-                k = sa[i + 3];
+    crate::install_pool(threads_usize, || {
+        for_each_thread(threads_usize, |thread| {
+            let start = thread * block_stride;
+            let end = if thread + 1 < threads_usize {
+                start + block_stride
+            } else {
+                n_usize
+            };
+            let mut k = if start > 0 { sa[start - 1] } else { n };
+            for &suffix in &sa[start..end] {
+                let Some(slot) = usize::try_from(suffix)
+                    .ok()
+                    .and_then(|index| plcp.get(index))
+                else {
+                    valid.store(false, Relaxed);
+                    return;
+                };
+                slot.store(k, Relaxed);
+                k = suffix;
             }
-            i += 4;
-        }
-
-        while i < end.min(n_usize) {
-            unsafe {
-                // SA is a suffix-array permutation, so each thread writes a disjoint PLCP slot.
-                *plcp_ptr.add(usize::try_from(sa[i]).expect("suffix index must be non-negative")) =
-                    k;
-            }
-            k = sa[i];
-            i += 1;
-        }
+        })
     });
+    valid.into_inner()
 }
 
 /// Internal helper: compute plcp.
@@ -13949,7 +14022,7 @@ fn compute_plcp(
     n: FastSint,
     omp_block_start: FastSint,
     omp_block_size: FastSint,
-) {
+) -> bool {
     let start = usize::try_from(omp_block_start).expect("omp_block_start must be non-negative");
     let size = usize::try_from(omp_block_size).expect("omp_block_size must be non-negative");
     let end = start + size;
@@ -13957,41 +14030,46 @@ fn compute_plcp(
     let mut l = 0usize;
 
     for i in start..end.min(n_usize) {
-        let k = usize::try_from(plcp[i]).expect("phi entry must be non-negative");
+        // Negative if no suffix led here: the array was not a permutation.
+        let Ok(k) = usize::try_from(plcp[i]) else {
+            return false;
+        };
         let m = n_usize - i.max(k);
         l = crate::extend_prefix::<_, false>(t, i, k, l, m);
         plcp[i] = SaSint::try_from(l).expect("LCP length must fit SaSint");
         l = l.saturating_sub(1);
     }
+    true
 }
 
 /// Internal helper: compute plcp (OpenMP variant).
-fn compute_plcp_omp(t: &[u8], plcp: &mut [SaSint], n: SaSint, threads: SaSint) {
+fn compute_plcp_omp(t: &[u8], plcp: &mut [SaSint], n: SaSint, threads: SaSint) -> bool {
     if threads == 1 || n < 65_536 {
-        compute_plcp(t, plcp, n as FastSint, 0, n as FastSint);
-        return;
+        return compute_plcp(t, plcp, n as FastSint, 0, n as FastSint);
     }
 
     let n_usize = usize::try_from(n).expect("n must be non-negative");
     let threads_usize = usize::try_from(threads).expect("threads must be non-negative");
     let chunk_size = ((n_usize / threads_usize) & !15usize).max(16);
-    run_rayon_with_threads(threads_usize, || {
+    crate::install_pool(threads_usize, || {
         plcp[..n_usize]
             .par_chunks_mut(chunk_size)
             .enumerate()
-            .for_each(|(chunk_index, chunk)| {
+            .try_for_each(|(chunk_index, chunk)| {
                 let start = chunk_index * chunk_size;
                 let mut l = 0usize;
                 for (offset, value) in chunk.iter_mut().enumerate() {
                     let i = start + offset;
-                    let k = usize::try_from(*value).expect("phi entry must be non-negative");
+                    let k = usize::try_from(*value).ok()?;
                     let m = n_usize - i.max(k);
                     l = crate::extend_prefix::<_, false>(t, i, k, l, m);
                     *value = SaSint::try_from(l).expect("LCP length must fit SaSint");
                     l = l.saturating_sub(1);
                 }
-            });
-    });
+                Some(())
+            })
+    })
+    .is_some()
 }
 
 /// Internal helper: compute plcp gsa.
@@ -14000,46 +14078,51 @@ fn compute_plcp_gsa(
     plcp: &mut [SaSint],
     omp_block_start: FastSint,
     omp_block_size: FastSint,
-) {
+) -> bool {
     let start = usize::try_from(omp_block_start).expect("omp_block_start must be non-negative");
     let size = usize::try_from(omp_block_size).expect("omp_block_size must be non-negative");
     let end = start + size;
     let mut l = 0usize;
 
     for i in start..end.min(t.len()) {
-        let k = usize::try_from(plcp[i]).expect("phi entry must be non-negative");
+        // Negative if no suffix led here: the array was not a permutation.
+        let Ok(k) = usize::try_from(plcp[i]) else {
+            return false;
+        };
         l = crate::extend_prefix::<_, true>(t, i, k, l, t.len() - i.max(k));
         plcp[i] = SaSint::try_from(l).expect("LCP length must fit SaSint");
         l = l.saturating_sub(1);
     }
+    true
 }
 
 /// Internal helper: compute plcp gsa (OpenMP variant).
-fn compute_plcp_gsa_omp(t: &[u8], plcp: &mut [SaSint], n: SaSint, threads: SaSint) {
+fn compute_plcp_gsa_omp(t: &[u8], plcp: &mut [SaSint], n: SaSint, threads: SaSint) -> bool {
     if threads == 1 || n < 65_536 {
-        compute_plcp_gsa(t, plcp, 0, n as FastSint);
-        return;
+        return compute_plcp_gsa(t, plcp, 0, n as FastSint);
     }
 
     let n_usize = usize::try_from(n).expect("n must be non-negative");
     let threads_usize = usize::try_from(threads).expect("threads must be non-negative");
     let chunk_size = ((n_usize / threads_usize) & !15usize).max(16);
-    run_rayon_with_threads(threads_usize, || {
+    crate::install_pool(threads_usize, || {
         plcp[..n_usize]
             .par_chunks_mut(chunk_size)
             .enumerate()
-            .for_each(|(chunk_index, chunk)| {
+            .try_for_each(|(chunk_index, chunk)| {
                 let start = chunk_index * chunk_size;
                 let mut l = 0usize;
                 for (offset, value) in chunk.iter_mut().enumerate() {
                     let i = start + offset;
-                    let k = usize::try_from(*value).expect("phi entry must be non-negative");
+                    let k = usize::try_from(*value).ok()?;
                     l = crate::extend_prefix::<_, true>(t, i, k, l, t.len() - i.max(k));
                     *value = SaSint::try_from(l).expect("LCP length must fit SaSint");
                     l = l.saturating_sub(1);
                 }
-            });
-    });
+                Some(())
+            })
+    })
+    .is_some()
 }
 
 /// Internal helper: compute plcp int.
@@ -14049,7 +14132,7 @@ fn compute_plcp_int(
     n: FastSint,
     omp_block_start: FastSint,
     omp_block_size: FastSint,
-) {
+) -> bool {
     let start = usize::try_from(omp_block_start).expect("omp_block_start must be non-negative");
     let size = usize::try_from(omp_block_size).expect("omp_block_size must be non-negative");
     let end = start + size;
@@ -14057,41 +14140,46 @@ fn compute_plcp_int(
     let mut l = 0usize;
 
     for i in start..end.min(n_usize) {
-        let k = usize::try_from(plcp[i]).expect("phi entry must be non-negative");
+        // Negative if no suffix led here: the array was not a permutation.
+        let Ok(k) = usize::try_from(plcp[i]) else {
+            return false;
+        };
         let m = n_usize - i.max(k);
         l = crate::extend_prefix::<_, false>(t, i, k, l, m);
         plcp[i] = SaSint::try_from(l).expect("LCP length must fit SaSint");
         l = l.saturating_sub(1);
     }
+    true
 }
 
 /// Internal helper: compute plcp int (OpenMP variant).
-fn compute_plcp_int_omp(t: &[SaSint], plcp: &mut [SaSint], n: SaSint, threads: SaSint) {
+fn compute_plcp_int_omp(t: &[SaSint], plcp: &mut [SaSint], n: SaSint, threads: SaSint) -> bool {
     if threads == 1 || n < 65_536 {
-        compute_plcp_int(t, plcp, n as FastSint, 0, n as FastSint);
-        return;
+        return compute_plcp_int(t, plcp, n as FastSint, 0, n as FastSint);
     }
 
     let n_usize = usize::try_from(n).expect("n must be non-negative");
     let threads_usize = usize::try_from(threads).expect("threads must be non-negative");
     let chunk_size = ((n_usize / threads_usize) & !15usize).max(16);
-    run_rayon_with_threads(threads_usize, || {
+    crate::install_pool(threads_usize, || {
         plcp[..n_usize]
             .par_chunks_mut(chunk_size)
             .enumerate()
-            .for_each(|(chunk_index, chunk)| {
+            .try_for_each(|(chunk_index, chunk)| {
                 let start = chunk_index * chunk_size;
                 let mut l = 0usize;
                 for (offset, value) in chunk.iter_mut().enumerate() {
                     let i = start + offset;
-                    let k = usize::try_from(*value).expect("phi entry must be non-negative");
+                    let k = usize::try_from(*value).ok()?;
                     let m = n_usize - i.max(k);
                     l = crate::extend_prefix::<_, false>(t, i, k, l, m);
                     *value = SaSint::try_from(l).expect("LCP length must fit SaSint");
                     l = l.saturating_sub(1);
                 }
-            });
-    });
+                Some(())
+            })
+    })
+    .is_some()
 }
 
 /// Internal helper: compute lcp.
@@ -14101,7 +14189,7 @@ fn compute_lcp(
     lcp: &mut [SaSint],
     omp_block_start: FastSint,
     omp_block_size: FastSint,
-) {
+) -> bool {
     let start = usize::try_from(omp_block_start).expect("omp_block_start must be non-negative");
     let size = usize::try_from(omp_block_size).expect("omp_block_size must be non-negative");
     let end = start + size;
@@ -14111,10 +14199,11 @@ fn compute_lcp(
             .ok()
             .and_then(|index| plcp.get(index))
         else {
-            return;
+            return false;
         };
         lcp[i] = *value;
     }
+    true
 }
 
 /// Internal helper: compute lcp (OpenMP variant).
@@ -14126,15 +14215,24 @@ pub fn compute_lcp_omp(
     n: SaSint,
     threads: SaSint,
 ) {
+    lcp_in_blocks(plcp, sa, lcp, n, threads);
+}
+
+fn lcp_in_blocks(
+    plcp: &[SaSint],
+    sa: &[SaSint],
+    lcp: &mut [SaSint],
+    n: SaSint,
+    threads: SaSint,
+) -> bool {
     if threads <= 0
         || usize::try_from(n).map_or(true, |size| size > sa.len().min(plcp.len()).min(lcp.len()))
         || usize::try_from(threads).is_err()
     {
-        return;
+        return false;
     }
     if threads == 1 || n < 65_536 {
-        compute_lcp(plcp, sa, lcp, 0, n as FastSint);
-        return;
+        return compute_lcp(plcp, sa, lcp, 0, n as FastSint);
     }
 
     let n_usize = usize::try_from(n).expect("n must be non-negative");
@@ -14143,23 +14241,19 @@ pub fn compute_lcp_omp(
     assert!(lcp.len() >= n_usize);
     let threads_usize = usize::try_from(threads).expect("threads must be non-negative");
     let chunk_size = ((n_usize / threads_usize) & !15usize).max(16);
-    run_rayon_with_threads(threads_usize, || {
+    crate::install_pool(threads_usize, || {
         lcp[..n_usize]
             .par_chunks_mut(chunk_size)
             .enumerate()
-            .for_each(|(chunk_index, chunk)| {
+            .try_for_each(|(chunk_index, chunk)| {
                 let start = chunk_index * chunk_size;
                 for (out, &suffix) in chunk.iter_mut().zip(&sa[start..]) {
-                    let Some(&v) = usize::try_from(suffix)
-                        .ok()
-                        .and_then(|index| plcp.get(index))
-                    else {
-                        return;
-                    };
-                    *out = v;
+                    *out = *plcp.get(usize::try_from(suffix).ok()?)?;
                 }
-            });
-    });
+                Some(())
+            })
+    })
+    .is_some()
 }
 
 /// Constructs the permuted longest common prefix array (PLCP) of a given string and a suffix array.
@@ -14173,7 +14267,7 @@ pub fn compute_lcp_omp(
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
 pub fn libsais_plcp(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint {
-    if !crate::is_permutation(sa) {
+    if t.len() > SaSint::MAX as usize {
         return -1;
     }
     if sa.len() != t.len() || plcp.len() != t.len() {
@@ -14181,15 +14275,25 @@ pub fn libsais_plcp(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint {
     }
     if t.len() <= 1 {
         if t.len() == 1 {
+            if sa[0] != 0 {
+                return -1;
+            }
             plcp[0] = 0;
         }
         return 0;
     }
 
     let n = SaSint::try_from(t.len()).expect("input length must fit SaSint");
-    compute_phi(sa, plcp, n, 0, n as FastSint);
-    compute_plcp_omp(t, plcp, n, 1);
-    0
+    // A suffix that occurs twice leaves a hole, which the next step finds.
+    plcp.fill(-1);
+    if !compute_phi(sa, plcp, n, 0, n as FastSint) {
+        return -1;
+    }
+    if compute_plcp_omp(t, plcp, n, 1) {
+        0
+    } else {
+        -1
+    }
 }
 
 /// Constructs the permuted longest common prefix array (PLCP) of a given string set and a generalized suffix array (GSA).
@@ -14203,7 +14307,7 @@ pub fn libsais_plcp(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint {
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
 pub fn libsais_plcp_gsa(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint {
-    if !crate::is_permutation(sa) {
+    if t.len() > SaSint::MAX as usize {
         return -1;
     }
     if t.last().copied().unwrap_or(0) != 0 {
@@ -14214,15 +14318,25 @@ pub fn libsais_plcp_gsa(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint 
     }
     if t.len() <= 1 {
         if t.len() == 1 {
+            if sa[0] != 0 {
+                return -1;
+            }
             plcp[0] = 0;
         }
         return 0;
     }
 
     let n = SaSint::try_from(t.len()).expect("input length must fit SaSint");
-    compute_phi(sa, plcp, n, 0, n as FastSint);
-    compute_plcp_gsa_omp(t, plcp, n, 1);
-    0
+    // A suffix that occurs twice leaves a hole, which the next step finds.
+    plcp.fill(-1);
+    if !compute_phi(sa, plcp, n, 0, n as FastSint) {
+        return -1;
+    }
+    if compute_plcp_gsa_omp(t, plcp, n, 1) {
+        0
+    } else {
+        -1
+    }
 }
 
 /// Constructs the permuted longest common prefix array (PLCP) of a integer array and a suffix array.
@@ -14236,7 +14350,7 @@ pub fn libsais_plcp_gsa(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint 
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
 pub fn libsais_plcp_int(t: &[SaSint], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint {
-    if !crate::is_permutation(sa) {
+    if t.len() > SaSint::MAX as usize {
         return -1;
     }
     if sa.len() != t.len() || plcp.len() != t.len() {
@@ -14244,15 +14358,25 @@ pub fn libsais_plcp_int(t: &[SaSint], sa: &[SaSint], plcp: &mut [SaSint]) -> SaS
     }
     if t.len() <= 1 {
         if t.len() == 1 {
+            if sa[0] != 0 {
+                return -1;
+            }
             plcp[0] = 0;
         }
         return 0;
     }
 
     let n = SaSint::try_from(t.len()).expect("input length must fit SaSint");
-    compute_phi(sa, plcp, n, 0, n as FastSint);
-    compute_plcp_int_omp(t, plcp, n, 1);
-    0
+    // A suffix that occurs twice leaves a hole, which the next step finds.
+    plcp.fill(-1);
+    if !compute_phi(sa, plcp, n, 0, n as FastSint) {
+        return -1;
+    }
+    if compute_plcp_int_omp(t, plcp, n, 1) {
+        0
+    } else {
+        -1
+    }
 }
 
 /// Constructs the longest common prefix array (LCP) of a given permuted longest common prefix array (PLCP) and a suffix array.
@@ -14266,10 +14390,7 @@ pub fn libsais_plcp_int(t: &[SaSint], sa: &[SaSint], plcp: &mut [SaSint]) -> SaS
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
 pub fn libsais_lcp(plcp: &[SaSint], sa: &[SaSint], lcp: &mut [SaSint]) -> SaSint {
-    if sa
-        .iter()
-        .any(|&v| usize::try_from(v).map_or(true, |j| j >= plcp.len()))
-    {
+    if sa.len() > SaSint::MAX as usize {
         return -1;
     }
     if plcp.len() != sa.len() || lcp.len() != sa.len() {
@@ -14277,19 +14398,25 @@ pub fn libsais_lcp(plcp: &[SaSint], sa: &[SaSint], lcp: &mut [SaSint]) -> SaSint
     }
     if sa.len() <= 1 {
         if sa.len() == 1 {
-            lcp[0] = plcp[usize::try_from(sa[0]).expect("suffix index must be non-negative")];
+            if sa[0] != 0 {
+                return -1;
+            }
+            lcp[0] = plcp[0];
         }
         return 0;
     }
 
-    compute_lcp_omp(
+    if lcp_in_blocks(
         plcp,
         sa,
         lcp,
         SaSint::try_from(sa.len()).expect("suffix array length must fit SaSint"),
         1,
-    );
-    0
+    ) {
+        0
+    } else {
+        -1
+    }
 }
 
 /// Constructs the permuted longest common prefix array (PLCP) of a given string and a suffix array in parallel using OpenMP.
@@ -14303,16 +14430,10 @@ pub fn libsais_lcp(plcp: &[SaSint], sa: &[SaSint], lcp: &mut [SaSint]) -> SaSint
 ///
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
-///
-/// # Safety
-/// When the parallel scatter runs, `sa` must be a permutation of
-/// `0..t.len()`. In particular, its destinations must be in bounds and unique.
-pub unsafe fn libsais_plcp_omp(
-    t: &[u8],
-    sa: &[SaSint],
-    plcp: &mut [SaSint],
-    threads: SaSint,
-) -> SaSint {
+pub fn libsais_plcp_omp(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint], threads: SaSint) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     if threads < 0 {
         return -1;
     }
@@ -14321,6 +14442,9 @@ pub unsafe fn libsais_plcp_omp(
     }
     if t.len() <= 1 {
         if t.len() == 1 {
+            if sa[0] != 0 {
+                return -1;
+            }
             plcp[0] = 0;
         }
         return 0;
@@ -14328,11 +14452,16 @@ pub unsafe fn libsais_plcp_omp(
 
     let n = SaSint::try_from(t.len()).expect("input length must fit SaSint");
     let threads = normalize_omp_threads(threads);
-    // SAFETY: the public API requires unique, in-bounds scatter destinations,
-    // and both slice lengths have been checked.
-    unsafe { compute_phi_omp(sa, plcp, n, threads) };
-    compute_plcp_omp(t, plcp, n, threads);
-    0
+    // A suffix that occurs twice leaves a hole, which the next step finds.
+    plcp.fill(-1);
+    if !compute_phi_omp(sa, plcp, n, threads) {
+        return -1;
+    }
+    if compute_plcp_omp(t, plcp, n, threads) {
+        0
+    } else {
+        -1
+    }
 }
 
 /// Constructs the permuted longest common prefix array (PLCP) of a given string set and a generalized suffix array (GSA) in parallel using OpenMP.
@@ -14346,16 +14475,15 @@ pub unsafe fn libsais_plcp_omp(
 ///
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
-///
-/// # Safety
-/// When the parallel scatter runs, `sa` must be a permutation of
-/// `0..t.len()`. In particular, its destinations must be in bounds and unique.
-pub unsafe fn libsais_plcp_gsa_omp(
+pub fn libsais_plcp_gsa_omp(
     t: &[u8],
     sa: &[SaSint],
     plcp: &mut [SaSint],
     threads: SaSint,
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     if threads < 0 || t.last().copied().unwrap_or(0) != 0 {
         return -1;
     }
@@ -14364,6 +14492,9 @@ pub unsafe fn libsais_plcp_gsa_omp(
     }
     if t.len() <= 1 {
         if t.len() == 1 {
+            if sa[0] != 0 {
+                return -1;
+            }
             plcp[0] = 0;
         }
         return 0;
@@ -14371,11 +14502,16 @@ pub unsafe fn libsais_plcp_gsa_omp(
 
     let n = SaSint::try_from(t.len()).expect("input length must fit SaSint");
     let threads = normalize_omp_threads(threads);
-    // SAFETY: the public API requires unique, in-bounds scatter destinations,
-    // and both slice lengths have been checked.
-    unsafe { compute_phi_omp(sa, plcp, n, threads) };
-    compute_plcp_gsa_omp(t, plcp, n, threads);
-    0
+    // A suffix that occurs twice leaves a hole, which the next step finds.
+    plcp.fill(-1);
+    if !compute_phi_omp(sa, plcp, n, threads) {
+        return -1;
+    }
+    if compute_plcp_gsa_omp(t, plcp, n, threads) {
+        0
+    } else {
+        -1
+    }
 }
 
 /// Constructs the permuted longest common prefix array (PLCP) of a given integer array and a suffix array in parallel using OpenMP.
@@ -14389,16 +14525,15 @@ pub unsafe fn libsais_plcp_gsa_omp(
 ///
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
-///
-/// # Safety
-/// When the parallel scatter runs, `sa` must be a permutation of
-/// `0..t.len()`. In particular, its destinations must be in bounds and unique.
-pub unsafe fn libsais_plcp_int_omp(
+pub fn libsais_plcp_int_omp(
     t: &[SaSint],
     sa: &[SaSint],
     plcp: &mut [SaSint],
     threads: SaSint,
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     if threads < 0 {
         return -1;
     }
@@ -14407,6 +14542,9 @@ pub unsafe fn libsais_plcp_int_omp(
     }
     if t.len() <= 1 {
         if t.len() == 1 {
+            if sa[0] != 0 {
+                return -1;
+            }
             plcp[0] = 0;
         }
         return 0;
@@ -14414,11 +14552,16 @@ pub unsafe fn libsais_plcp_int_omp(
 
     let n = SaSint::try_from(t.len()).expect("input length must fit SaSint");
     let threads = normalize_omp_threads(threads);
-    // SAFETY: the public API requires unique, in-bounds scatter destinations,
-    // and both slice lengths have been checked.
-    unsafe { compute_phi_omp(sa, plcp, n, threads) };
-    compute_plcp_int_omp(t, plcp, n, threads);
-    0
+    // A suffix that occurs twice leaves a hole, which the next step finds.
+    plcp.fill(-1);
+    if !compute_phi_omp(sa, plcp, n, threads) {
+        return -1;
+    }
+    if compute_plcp_int_omp(t, plcp, n, threads) {
+        0
+    } else {
+        -1
+    }
 }
 
 /// Constructs the longest common prefix array (LCP) of a given permuted longest common prefix array (PLCP) and a suffix array in parallel using OpenMP.
@@ -14438,10 +14581,7 @@ pub fn libsais_lcp_omp(
     lcp: &mut [SaSint],
     threads: SaSint,
 ) -> SaSint {
-    if sa
-        .iter()
-        .any(|&v| usize::try_from(v).map_or(true, |j| j >= plcp.len()))
-    {
+    if sa.len() > SaSint::MAX as usize {
         return -1;
     }
     if threads < 0 {
@@ -14452,19 +14592,25 @@ pub fn libsais_lcp_omp(
     }
     if sa.len() <= 1 {
         if sa.len() == 1 {
-            lcp[0] = plcp[usize::try_from(sa[0]).expect("suffix index must be non-negative")];
+            if sa[0] != 0 {
+                return -1;
+            }
+            lcp[0] = plcp[0];
         }
         return 0;
     }
 
-    compute_lcp_omp(
+    if lcp_in_blocks(
         plcp,
         sa,
         lcp,
         SaSint::try_from(sa.len()).expect("suffix array length must fit SaSint"),
         normalize_omp_threads(threads),
-    );
-    0
+    ) {
+        0
+    } else {
+        -1
+    }
 }
 
 /// Internal helper: unbwt compute histogram.
@@ -15657,6 +15803,9 @@ fn unbwt_main_ctx(
         return -2;
     }
 
+    // Symbols of an invalid BWT can make the decoder read the last cell, which
+    // no row fills then. It must not hold a value from an earlier call.
+    ctx.fastbits[required_fastbits - 1] = 0;
     unbwt_core(
         t,
         u,
@@ -15691,6 +15840,9 @@ pub fn libsais_unbwt(
     freq: Option<&[SaSint]>,
     i: SaSint,
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     libsais_unbwt_aux(
         t,
         u,
@@ -15722,6 +15874,9 @@ pub fn libsais_unbwt_ctx(
     freq: Option<&[SaSint]>,
     i: SaSint,
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     libsais_unbwt_aux_ctx(
         ctx,
         t,
@@ -15754,6 +15909,9 @@ pub fn libsais_unbwt_aux(
     r: SaSint,
     i: &[SaSint],
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     let t_len = t.len();
     let n = SaSint::try_from(t_len).expect("input length must fit SaSint");
     if u.len() < t_len
@@ -15825,6 +15983,9 @@ pub fn libsais_unbwt_aux_ctx(
     r: SaSint,
     i: &[SaSint],
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     let t_len = t.len();
     let n = SaSint::try_from(t_len).expect("input length must fit SaSint");
     if u.len() < t_len
@@ -15866,7 +16027,9 @@ pub fn libsais_unbwt_aux_ctx(
         .map(|&sample| SaUint::try_from(sample).expect("sample was validated positive"))
         .collect();
     let mut p = vec![0u32; t_len + 1];
-    let result = unbwt_main_ctx(ctx, t, u, &mut p, n, freq, r, &i_u32);
+    let result = crate::install_pool(ctx.threads.max(1) as usize, || {
+        unbwt_main_ctx(ctx, t, u, &mut p, n, freq, r, &i_u32)
+    });
     for t in 0..t_len {
         a[t] = p[t] as SaSint;
     }
@@ -15909,6 +16072,9 @@ pub fn libsais_unbwt_omp(
     i: SaSint,
     threads: SaSint,
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     libsais_unbwt_aux_omp(
         t,
         u,
@@ -15943,6 +16109,9 @@ pub fn libsais_unbwt_aux_omp(
     i: &[SaSint],
     threads: SaSint,
 ) -> SaSint {
+    if t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     let t_len = t.len();
     let n = SaSint::try_from(t_len).expect("input length must fit SaSint");
     if threads < 0
@@ -15986,7 +16155,9 @@ pub fn libsais_unbwt_aux_omp(
         .map(|&sample| SaUint::try_from(sample).expect("sample was validated positive"))
         .collect();
     let mut p = vec![0u32; t_len + 1];
-    let result = unbwt_main(t, u, &mut p, n, freq, r, &i_u32, threads);
+    let result = crate::install_pool(threads.max(1) as usize, || {
+        unbwt_main(t, u, &mut p, n, freq, r, &i_u32, threads)
+    });
     for idx in 0..t_len {
         a[idx] = p[idx] as SaSint;
     }
@@ -18041,7 +18212,14 @@ mod tests {
         ];
 
         // SAFETY: all symbols in the fixture are valid suffix-array indices.
-        unsafe { place_cached_suffixes(sa.as_mut_ptr(), &cache, 0, cache.len() as FastSint) };
+        unsafe {
+            place_cached_suffixes(
+                crate::SyncMutPtr::new(&mut sa),
+                &cache,
+                0,
+                cache.len() as FastSint,
+            )
+        };
 
         assert_eq!(sa[2], 10);
         assert_eq!(sa[5], 20);
@@ -18074,7 +18252,7 @@ mod tests {
             },
         ];
         // SAFETY: all nonnegative symbols in the fixture are valid SA indices.
-        unsafe { compact_and_place_cached_suffixes(sa.as_mut_ptr(), &mut cache) };
+        unsafe { compact_and_place_cached_suffixes(crate::SyncMutPtr::new(&mut sa), &mut cache) };
 
         assert_eq!(sa[2], 10);
         assert_eq!(sa[5], 20);
@@ -21118,8 +21296,8 @@ mod tests {
 
         let mut plcp_single = vec![0; n];
         let mut plcp_threaded = vec![0; n];
-        unsafe { compute_phi_omp(&sa, &mut plcp_single, n as SaSint, 1) };
-        unsafe { compute_phi_omp(&sa, &mut plcp_threaded, n as SaSint, 4) };
+        assert!(compute_phi_omp(&sa, &mut plcp_single, n as SaSint, 1));
+        assert!(compute_phi_omp(&sa, &mut plcp_threaded, n as SaSint, 4));
         assert_eq!(plcp_threaded, plcp_single);
 
         compute_plcp_omp(&text, &mut plcp_single, n as SaSint, 1);

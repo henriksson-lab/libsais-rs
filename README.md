@@ -5,8 +5,9 @@
 The current development version targets [libsais 2.12.3](https://github.com/IlyaGrebnov/libsais/tree/9dfb327003f4fd62a649ff31e5538e7f7b734cba).
 See [implementation differences](DEVIATIONS.md) and [upstream review](UPSTREAM_BUGS.md).
 
+* 2027-01-01 — Audit of the whole code. **All earlier versions can panic on valid input**: some short texts such as `CACAC`, and 16-bit texts of 65,536 symbols or more with several threads. Fixed in 0.4.0 (unreleased), which also makes the 16-bit functions faster. See the [changelog](CHANGELOG.md).
 * 2027-01-01 — **0.4.0 (unreleased)** adds cyclic BWT, reuses 64-bit suffix-array storage for smaller indexes, and checks integer alphabets, transform frequencies and worker counts. See [performance](#performance) for the faster byte sorter.
-* **0.3.0 (unreleased)** fixes unsafe cache placement and mutable aliasing in threaded and recursive code. The placement loop still runs in one pass. The 32-bit and 64-bit parallel PLCP APIs now require callers to guarantee that the input suffix array is an in-bounds permutation. See the [changelog](CHANGELOG.md#030-unreleased) and [issue #7](https://github.com/henriksson-lab/libsais-rs/issues/7).
+* **0.3.0 (unreleased)** fixes unsafe cache placement and mutable aliasing in threaded and recursive code. The placement loop still runs in one pass. See the [changelog](CHANGELOG.md#030-unreleased) and [issue #7](https://github.com/henriksson-lab/libsais-rs/issues/7).
 * 2026-11-18: 0.2.4 fixes mutable aliasing during suffix-array recursion reported by Miri Tree Borrows ([#6](https://github.com/henriksson-lab/libsais-rs/issues/6)).
 * 2026-08-01: Added CI
 * 2026-05-17: parallelization audit, work on 64bit. Appears to be functional
@@ -75,6 +76,8 @@ assert_eq!(&decoded, input);
 ```
 
 ## Development
+
+`cargo test` checks all public functions against their definitions and needs no C compiler. Set `LIBSAIS_TEST_SECONDS` and `LIBSAIS_TEST_SEED` to run the random part longer and with other input.
 
 The differential suite compares Rust results against the original C implementation. See [Using the `upstream-c` feature](#using-the-upstream-c-feature) below for the prerequisites, then:
 

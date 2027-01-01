@@ -39,7 +39,7 @@ jobs:
       # macos-latest runners are arm64 and ubuntu-latest is x86_64, so the
       # architecture-specific prefetch paths are both executed here.
       - name: Test
-        run: cargo test --release --lib
+        run: cargo test --release --lib --test definitions
 
   semver:
     name: Semver (public API vs the published crate)
