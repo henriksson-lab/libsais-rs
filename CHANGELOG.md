@@ -2,6 +2,14 @@
 
 ## 0.4.0 (unreleased)
 
+* Track filled byte buckets during reverse suffix sorting to skip a
+  clearing pass. For blocks of bytes in 0..=3, count symbol and type
+  combinations with POPCNT on x86-64 when available.
+* Reuse integer histograms in spare workspace when the reduced alphabet
+  is wide and all names are unique. Prefetch name and text positions
+  during renumbering. Place final integer suffixes directly from the
+  active cache entries.
+
 * Resolve independent groups of tied suffixes in parallel. Use smaller
   blocks for integer induction and compact names directly into the
   output when space permits. The overlapping path now scans backwards

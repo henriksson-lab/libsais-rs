@@ -224,18 +224,23 @@ Rust and C outputs matched the Rust serial suffix array in every run.
 
 | Implementation | Serial | 4 threads | 8 threads | 16 threads |
 | --- | ---: | ---: | ---: | ---: |
-| Rust 0.4.0 | 4.81 | 2.71 | 2.42 | 1.91 |
-| C 2.12.3 | 4.41 | 2.22 | 1.67 | 1.44 |
+| Rust 0.4.0 | 4.21 | 1.96 | 1.49 | 1.41 |
+| C 2.12.3 | 4.05 | 1.92 | 1.37 | 1.23 |
 
-Host load was high during this sweep. The four-thread Rust runs ranged
-from 2.63 to 5.45 s. At eight threads Rust took 1.86–2.46 s and C took
-1.49–1.79 s.
+At eight threads Rust took 1.45–1.61 s and C took
+1.31–1.55 s. Load on the shared machine varied across runs.
 
 For a separate eight-thread comparison on CPUs 16–23, we ran three
 pairs of builds and reversed their order in the middle pair. Median
-time was 2.46 s at `6d91c1b` and 2.07 s after the changes below.
-The new build was faster in two pairs. All outputs matched. C ranged
-from 1.61 to 6.03 s across the six runs, so the exact speedup is uncertain.
+time was 2.14 s at `14588ae` and 1.77 s with the latest changes.
+The new build was faster in all three pairs. C took 1.58–1.82 s across
+the six runs. All outputs matched.
+
+The plain byte sorter tracks filled bucket ranges during reverse induction.
+On x86-64 with POPCNT it counts occurrences of symbols 0–3 by suffix type
+using bit masks when all 64 bytes in a block are in that range.
+Integer sorting reuses saved counts on wide-alphabet leaves when the
+workspace permits and places active entries directly in the final scan.
 
 The byte sorter gathers suffixes directly into the tail while other
 workers clear the prefix. It resolves sparse ties by comparing subsequent

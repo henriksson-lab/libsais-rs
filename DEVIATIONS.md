@@ -27,9 +27,18 @@ assign names and resolve ties in parallel. On the benchmark host the
 scatter caches and histogram merges cost more than a serial scan at
 this density.
 Some 16-bit paths run their partitions sequentially. On x86-64, Rust uses
-baseline SSE2 for byte classification and extracting marker bits. Other
+baseline SSE2 for byte classification and extracting marker bits. If the
+CPU has POPCNT, the histogram kernel counts intersections of symbol and
+type masks for 64-byte windows containing only values 0 through 3. Other
 targets keep the scalar implementation of these operations. Upstream C
 also provides additional architecture-specific vector kernels.
+
+For the plain byte suffix array, the parallel reverse pass uses bucket
+heads and tails to find filled ranges. This avoids clearing and rescanning
+slots after forward induction. The generalized suffix array and BWT keep
+their own scans. The final integer pass scatters directly from active cache
+entries. A wide-alphabet leaf can reuse counts saved in two spare slots
+per symbol if the caller supplied enough workspace.
 
 ### LIBSAIS-D003: Cyclic transforms
 - Reason: api
