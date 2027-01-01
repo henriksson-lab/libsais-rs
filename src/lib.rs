@@ -1,5 +1,5 @@
 //! Rust translation of upstream [libsais](https://github.com/IlyaGrebnov/libsais)
-//! 2.10.4 by Ilya Grebnov.
+//! 2.12.3 by Ilya Grebnov.
 //!
 //! This module exposes the 32-bit suffix array, BWT, unBWT, PLCP and LCP entry
 //! points (mirroring `libsais.h`). The 16-bit (`libsais16`), 64-bit
@@ -13,6 +13,103 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
 
+// A request for billions of threads must not turn into billions of private
+// bucket arrays. Keep explicit small requests, including nested Rayon calls.
+fn worker_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .max(64)
+    })
+}
+
+// A small input can declare a huge alphabet, including one wider than
+// usize. Rank the symbols in order before allocating k bucket entries.
+// The reduced alphabet is at most n, so this path cannot recur twice.
+fn compact_sparse_alphabet<I: Copy + Ord + TryInto<usize> + TryFrom<usize>>(
+    t: &[I],
+    k: I,
+) -> Option<(Vec<I>, I)> {
+    if k.try_into()
+        .is_ok_and(|size| size <= t.len().saturating_mul(8).max(65536))
+    {
+        return None;
+    }
+    let mut keys = t.to_vec();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut ranks = Vec::with_capacity(t.len());
+    for symbol in t {
+        ranks.push(I::try_from(keys.binary_search(symbol).ok()?).ok()?);
+    }
+    Some((ranks, I::try_from(keys.len()).ok()?))
+}
+
+fn matches_histogram<T: Copy + Into<usize>, I: Copy + TryInto<usize>>(
+    t: &[T],
+    freq: &[I],
+    alphabet: usize,
+) -> bool {
+    if freq.len() < alphabet {
+        return false;
+    }
+    let mut counts = vec![0usize; alphabet];
+    for &v in t {
+        counts[v.into()] += 1;
+    }
+    counts
+        .iter()
+        .zip(freq)
+        .all(|(&expected, &actual)| actual.try_into().ok() == Some(expected))
+}
+
+// Missing destinations would leave old output values in the phi table.
+fn is_permutation<I: Copy + TryInto<usize>>(sa: &[I]) -> bool {
+    let mut seen = vec![0u64; sa.len().div_ceil(64)];
+    for &v in sa {
+        let Ok(index) = v.try_into() else {
+            return false;
+        };
+        if index >= sa.len() {
+            return false;
+        }
+        let mask = 1u64 << (index % 64);
+        let word = &mut seen[index / 64];
+        if *word & mask != 0 {
+            return false;
+        }
+        *word |= mask;
+    }
+    true
+}
+
+// Match a 16-byte block at a time as in 2.12.3, using bounded slices
+// so neither an unaligned load nor the final tail can cross the input.
+#[inline]
+fn extend_prefix<T: Copy + Eq + Default, const GSA: bool>(
+    t: &[T],
+    i: usize,
+    k: usize,
+    mut l: usize,
+    end: usize,
+) -> usize {
+    let width = 16 / std::mem::size_of::<T>();
+    l = l.min(end);
+    while end - l >= width {
+        let left = &t[i + l..i + l + width];
+        if left != &t[k + l..k + l + width] || (GSA && left.contains(&T::default())) {
+            break;
+        }
+        l += width;
+    }
+    while l < end && (!GSA || t[i + l] != T::default()) && t[i + l] == t[k + l] {
+        l += 1;
+    }
+    l
+}
+
+mod cyclic;
 pub mod libsais16;
 pub mod libsais16x64;
 pub mod libsais64;
@@ -102,7 +199,7 @@ pub const SUFFIX_GROUP_BIT: u32 = SAINT_BIT - 1;
 pub const SUFFIX_GROUP_MARKER: SaSint = 1_i32 << (SUFFIX_GROUP_BIT - 1);
 
 pub const LIBSAIS_LOCAL_BUFFER_SIZE: usize = 2000;
-pub const LIBSAIS_PER_THREAD_CACHE_SIZE: usize = 24_576;
+pub const LIBSAIS_PER_THREAD_CACHE_SIZE: usize = 49_152;
 
 pub const LIBSAIS_FLAGS_NONE: SaSint = 0;
 pub const LIBSAIS_FLAGS_BWT: SaSint = 1;
@@ -260,14 +357,18 @@ struct ThreadState {
 }
 
 impl ThreadState {
+    #[cfg(all(test, feature = "upstream-c"))]
     fn new() -> Self {
+        Self::with_capacity(LIBSAIS_PER_THREAD_CACHE_SIZE)
+    }
+    fn with_capacity(capacity: usize) -> Self {
         Self {
             position: 0,
             count: 0,
             m: 0,
             last_lms_suffix: 0,
             buckets: vec![0; 4 * ALPHABET_SIZE],
-            cache: vec![ThreadCache::default(); LIBSAIS_PER_THREAD_CACHE_SIZE],
+            cache: vec![ThreadCache::default(); capacity],
         }
     }
 }
@@ -305,12 +406,31 @@ fn align_up(value: usize, alignment: usize) -> usize {
 
 /// Internal helper: alloc thread state.
 fn alloc_thread_state(threads: SaSint) -> Option<Vec<ThreadState>> {
+    alloc_for_input(threads, usize::MAX, 1)
+}
+
+fn cache_limit(workers: usize) -> usize {
+    if workers == 2 {
+        2 * LIBSAIS_PER_THREAD_CACHE_SIZE
+    } else {
+        LIBSAIS_PER_THREAD_CACHE_SIZE
+    }
+}
+
+fn alloc_for_input(threads: SaSint, n: usize, entries: usize) -> Option<Vec<ThreadState>> {
     if threads <= 0 {
         return None;
     }
 
     let len = usize::try_from(threads).ok()?;
-    Some((0..len).map(|_| ThreadState::new()).collect())
+    // Block boundaries round down to a multiple of 16. The last worker
+    // can inherit the rounding remainder of every preceding worker.
+    let capacity = cache_limit(len).min((n / len).saturating_add(16 * len).saturating_mul(entries));
+    Some(
+        (0..len)
+            .map(|_| ThreadState::with_capacity(capacity))
+            .collect(),
+    )
 }
 
 /// Internal helper: create ctx main.
@@ -1401,17 +1521,14 @@ fn count_and_gather_compacted_lms_suffixes_32s_2k_nofs_omp(
     buckets: &mut [SaSint],
     threads: SaSint,
 ) -> SaSint {
-    let m;
     let omp_num_threads = if threads > 1 && n >= 65_536 { 2 } else { 1 };
 
     if omp_num_threads == 1 {
-        m = count_and_gather_compacted_lms_suffixes_32s_2k(t, sa, n, k, buckets, 0, n as FastSint);
+        count_and_gather_compacted_lms_suffixes_32s_2k(t, sa, n, k, buckets, 0, n as FastSint)
     } else {
         count_compacted_lms_suffixes_32s_2k(t, n, k, buckets);
-        m = gather_compacted_lms_suffixes_32s(t, sa, n);
+        gather_compacted_lms_suffixes_32s(t, sa, n)
     }
-
-    m
 }
 
 /// Internal helper: count and gather lms suffixes 32s 4k fs (OpenMP variant).
@@ -3196,7 +3313,7 @@ fn partial_sorting_scan_left_to_right_8u_omp(
             block_start += 1;
         } else {
             let mut block_max_end =
-                block_start + threads_usize * (LIBSAIS_PER_THREAD_CACHE_SIZE - 16 * threads_usize);
+                block_start + threads_usize * (cache_limit(threads_usize) - 16 * threads_usize);
             if block_max_end > left_suffixes_count {
                 block_max_end = left_suffixes_count;
             }
@@ -4044,7 +4161,7 @@ fn partial_sorting_shift_markers_32s_6k_omp(
                 let end = (buckets_ref[buckets_index4(c_usize, 0)] as isize) as usize;
                 let start = (temp_bucket_ref[buckets_index2(c_usize - 1, 0)] as isize) as usize;
                 if end <= start {
-                    c -= thread_count as isize * 1;
+                    c -= thread_count as isize;
                     continue;
                 }
                 // SAFETY: bucket intervals for distinct symbols are disjoint.
@@ -4221,11 +4338,7 @@ fn partial_sorting_scan_right_to_left_8u(
         i -= 2;
     }
 
-    j = if start + prefetch_distance < start + size {
-        start
-    } else {
-        start
-    };
+    j = start;
     while i >= j {
         let mut p = sa[i];
         d += SaSint::from(p < 0);
@@ -4781,9 +4894,8 @@ fn partial_sorting_scan_right_to_left_8u_omp(
             }
             block_start -= 1;
         } else {
-            let mut block_max_end = block_start.saturating_sub(
-                threads_usize * (LIBSAIS_PER_THREAD_CACHE_SIZE - 16 * threads_usize),
-            );
+            let mut block_max_end = block_start
+                .saturating_sub(threads_usize * (cache_limit(threads_usize) - 16 * threads_usize));
             if block_max_end + 1 < scan_start_usize {
                 block_max_end = scan_start_usize.saturating_sub(1);
             }
@@ -4869,9 +4981,8 @@ fn partial_gsa_scan_right_to_left_8u_omp(
             }
             block_start -= 1;
         } else {
-            let mut block_max_end = block_start.saturating_sub(
-                threads_usize * (LIBSAIS_PER_THREAD_CACHE_SIZE - 16 * threads_usize),
-            );
+            let mut block_max_end = block_start
+                .saturating_sub(threads_usize * (cache_limit(threads_usize) - 16 * threads_usize));
             if block_max_end + 1 < scan_start_usize {
                 block_max_end = scan_start_usize.saturating_sub(1);
             }
@@ -8945,7 +9056,7 @@ fn final_bwt_scan_left_to_right_8u_omp(
                 .expect("threads must be non-negative")
                 .min(thread_state.len())
                 .max(1);
-            let max_span = threads_usize * (LIBSAIS_PER_THREAD_CACHE_SIZE - 16 * threads_usize);
+            let max_span = threads_usize * (cache_limit(threads_usize) - 16 * threads_usize);
             let block_max_end = (block_start + max_span).min(n_usize);
             let mut block_end = block_start + 1;
             while block_end < block_max_end && sa[block_end] != 0 {
@@ -9016,7 +9127,7 @@ fn final_bwt_aux_scan_left_to_right_8u_omp(
                 .expect("threads must be non-negative")
                 .min(thread_state.len())
                 .max(1);
-            let max_span = threads_usize * (LIBSAIS_PER_THREAD_CACHE_SIZE - 16 * threads_usize);
+            let max_span = threads_usize * (cache_limit(threads_usize) - 16 * threads_usize);
             let block_max_end = (block_start + max_span).min(n_usize);
             let mut block_end = block_start + 1;
             while block_end < block_max_end && sa[block_end] != 0 {
@@ -9085,7 +9196,7 @@ fn final_sorting_scan_left_to_right_8u_omp(
                 .expect("threads must be non-negative")
                 .min(thread_state.len())
                 .max(1);
-            let max_span = threads_usize * (LIBSAIS_PER_THREAD_CACHE_SIZE - 16 * threads_usize);
+            let max_span = threads_usize * (cache_limit(threads_usize) - 16 * threads_usize);
             let block_max_end = (block_start + max_span).min(n_usize);
             let mut block_end = block_start + 1;
             while block_end < block_max_end && sa[block_end] != 0 {
@@ -10492,7 +10603,7 @@ fn final_bwt_scan_right_to_left_8u_omp(
                 .min(thread_state.len())
                 .max(1);
             let max_back =
-                threads_usize * LIBSAIS_PER_THREAD_CACHE_SIZE.saturating_sub(16 * threads_usize);
+                threads_usize * cache_limit(threads_usize).saturating_sub(16 * threads_usize);
             let block_max_end = block_start.saturating_sub(max_back);
             let mut block_end = block_start;
             while block_end > block_max_end && sa[block_end - 1] != 0 {
@@ -10552,8 +10663,8 @@ fn final_bwt_aux_scan_right_to_left_8u_omp(
                 .expect("threads must be non-negative")
                 .min(thread_state.len())
                 .max(1);
-            let max_back = threads_usize
-                * (LIBSAIS_PER_THREAD_CACHE_SIZE.saturating_sub(16 * threads_usize) / 2);
+            let max_back =
+                threads_usize * (cache_limit(threads_usize).saturating_sub(16 * threads_usize) / 2);
             let block_max_end = block_start.saturating_sub(max_back);
             let mut block_end = block_start;
             while block_end > block_max_end && sa[block_end - 1] != 0 {
@@ -10621,7 +10732,7 @@ fn final_sorting_scan_right_to_left_8u_omp(
                 .min(thread_state.len())
                 .max(1);
             let max_back =
-                threads_usize * LIBSAIS_PER_THREAD_CACHE_SIZE.saturating_sub(16 * threads_usize);
+                threads_usize * cache_limit(threads_usize).saturating_sub(16 * threads_usize);
             let block_max_end = block_start.saturating_sub(max_back).max(start);
             let mut block_end = block_start;
             while block_end > block_max_end && sa[block_end - 1] != 0 {
@@ -10679,7 +10790,7 @@ fn final_gsa_scan_right_to_left_8u_omp(
                 .min(thread_state.len())
                 .max(1);
             let max_back =
-                threads_usize * LIBSAIS_PER_THREAD_CACHE_SIZE.saturating_sub(16 * threads_usize);
+                threads_usize * cache_limit(threads_usize).saturating_sub(16 * threads_usize);
             let block_max_end = block_start.saturating_sub(max_back).max(start);
             let mut block_end = block_start;
             while block_end > block_max_end && sa[block_end - 1] != 0 {
@@ -11759,7 +11870,11 @@ fn merge_compacted_lms_suffixes_32s_omp(
 // Copy the unique LMS suffixes before borrowing the workspace prefix and
 // buckets separately. The source may occupy storage reused by the buckets.
 pub(crate) fn move_unique_lms_suffixes<T: Copy>(
-    sa: &mut [T], n: impl Into<i64>, m: impl Into<i64>, fs: impl Into<i64>, f: impl Into<i64>,
+    sa: &mut [T],
+    n: impl Into<i64>,
+    m: impl Into<i64>,
+    fs: impl Into<i64>,
+    f: impl Into<i64>,
 ) {
     let (n, m, fs, f) = (n.into(), m.into(), fs.into(), f.into());
     if f > 0 {
@@ -11782,7 +11897,7 @@ fn reconstruct_compacted_lms_suffixes_32s_2k_omp(
     thread_state: &mut [ThreadState],
 ) {
     if f > 0 {
-        let _ = count_and_gather_compacted_lms_suffixes_32s_2k_omp(
+        count_and_gather_compacted_lms_suffixes_32s_2k_omp(
             t,
             sa,
             n,
@@ -11841,7 +11956,7 @@ fn reconstruct_compacted_lms_suffixes_32s_1k_omp(
 
 fn normalize_omp_threads(threads: SaSint) -> SaSint {
     if threads > 0 {
-        threads
+        threads.min(crate::worker_limit() as SaSint)
     } else {
         std::thread::available_parallelism()
             .map(|value| value.get() as SaSint)
@@ -12078,7 +12193,7 @@ fn libsais_main_32s_recursion(
             }
         }
 
-        return 0;
+        0
     } else if k > 0 && n <= SAINT_MAX / 2 && ((fs / k) >= 4 || (local_buffer_size / k) >= 4) {
         let k_usize = usize::try_from(k).expect("k must be non-negative");
         let alignment = if fs >= 1024 && ((fs - 1024) / k) >= 4 {
@@ -12226,7 +12341,7 @@ fn libsais_main_32s_recursion(
             induce_final_order_32s_4k(t, sa, n, k, buckets, threads, thread_state);
         }
 
-        return 0;
+        0
     } else if k > 0 && ((fs / k) >= 2 || (local_buffer_size / k) >= 2) {
         let k_usize = usize::try_from(k).expect("k must be non-negative");
         let alignment = if fs >= 1024 && ((fs - 1024) / k) >= 2 {
@@ -12387,7 +12502,7 @@ fn libsais_main_32s_recursion(
             induce_final_order_32s_2k(t, sa, n, k, buckets, threads, thread_state);
         }
 
-        return 0;
+        0
     } else {
         let k_usize = usize::try_from(k).expect("k must be non-negative");
         let mut heap_buckets = if fs < k { Some(vec![0; k_usize]) } else { None };
@@ -12677,10 +12792,11 @@ fn libsais_main(
 ) -> SaSint {
     let threads = normalize_omp_threads(threads);
     if threads > 1 {
-        let mut thread_state = match alloc_thread_state(threads) {
-            Some(thread_state) => thread_state,
-            None => return -2,
-        };
+        let mut thread_state =
+            match alloc_for_input(threads, t.len(), if i.is_some() { 2 } else { 1 }) {
+                Some(thread_state) => thread_state,
+                None => return -2,
+            };
         let mut buckets = vec![0; 8 * ALPHABET_SIZE];
 
         install_pool(threads as usize, || {
@@ -12723,9 +12839,13 @@ fn libsais_main_int(
     fs: SaSint,
     threads: SaSint,
 ) -> SaSint {
+    if let Some((mut ranks, alphabet)) = crate::compact_sparse_alphabet(t, k) {
+        return libsais_main_int(&mut ranks, sa, alphabet, fs, threads);
+    }
+
     let threads = normalize_omp_threads(threads);
     let mut thread_state = if threads > 1 {
-        match alloc_thread_state(threads) {
+        match alloc_for_input(threads, t.len(), 1) {
             Some(thread_state) => thread_state,
             None => return -2,
         }
@@ -12774,9 +12894,7 @@ fn libsais_main_ctx(
     let buckets = &mut ctx.buckets;
 
     install_pool(threads.max(1) as usize, || {
-        libsais_main_8u(
-            t, sa, buckets, flags, r, i, fs, freq, threads, thread_state,
-        )
+        libsais_main_8u(t, sa, buckets, flags, r, i, fs, freq, threads, thread_state)
     })
 }
 
@@ -12980,6 +13098,9 @@ pub fn libsais_gsa(t: &[u8], sa: &mut [SaSint], fs: SaSint, freq: Option<&mut [S
 /// # Returns
 /// 0 if no error occurred, -1 or -2 otherwise.
 pub fn libsais_int(t: &mut [SaSint], sa: &mut [SaSint], k: SaSint, fs: SaSint) -> SaSint {
+    if t.len() > 1 && (k <= 0 || t.iter().any(|&value| value < 0 || value >= k)) {
+        return -1;
+    }
     if fs < 0
         || sa.len()
             < t.len()
@@ -13098,6 +13219,92 @@ pub fn libsais_gsa_ctx(
     }
 
     libsais_main_ctx(ctx, t, sa, LIBSAIS_FLAGS_GSA, 0, None, fs, freq)
+}
+
+/// Sorts cyclic rotations without a sentinel. Returns the zero-based primary
+/// row or a negative status. Scratch space must hold `t.len() + fs` entries.
+pub fn libsais_bwt_cyclic(
+    t: &[u8],
+    u: &mut [u8],
+    a: &mut [SaSint],
+    fs: SaSint,
+    freq: Option<&mut [SaSint]>,
+) -> SaSint {
+    crate::cyclic::forward(t, u, a, fs, |rotated, sa| libsais(rotated, sa, fs, freq))
+        .unwrap_or_else(|status| status)
+}
+
+/// Reverses a cyclic BWT with a zero-based primary row. The rank walk is
+/// serial and uses the first `t.len()` entries of caller-provided scratch.
+pub fn libsais_unbwt_cyclic(
+    t: &[u8],
+    u: &mut [u8],
+    a: &mut [SaSint],
+    freq: Option<&[SaSint]>,
+    index: SaSint,
+) -> SaSint {
+    crate::cyclic::inverse(t, u, a, freq, index).unwrap_or_else(|status| status)
+}
+
+/// Sorts cyclic rotations without a sentinel. Returns the zero-based primary
+/// row or a negative status. Scratch space must hold `t.len() + fs` entries.
+pub fn libsais_bwt_cyclic_omp(
+    t: &[u8],
+    u: &mut [u8],
+    a: &mut [SaSint],
+    fs: SaSint,
+    freq: Option<&mut [SaSint]>,
+    threads: SaSint,
+) -> SaSint {
+    crate::cyclic::forward(t, u, a, fs, |rotated, sa| {
+        libsais_omp(rotated, sa, fs, freq, threads)
+    })
+    .unwrap_or_else(|status| status)
+}
+
+/// Reverses a cyclic BWT with a zero-based primary row. The rank walk is
+/// serial and uses the first `t.len()` entries of caller-provided scratch.
+pub fn libsais_unbwt_cyclic_omp(
+    t: &[u8],
+    u: &mut [u8],
+    a: &mut [SaSint],
+    freq: Option<&[SaSint]>,
+    index: SaSint,
+    threads: SaSint,
+) -> SaSint {
+    if threads < 0 {
+        return -1;
+    }
+    crate::cyclic::inverse(t, u, a, freq, index).unwrap_or_else(|status| status)
+}
+
+/// Sorts cyclic rotations without a sentinel. Returns the zero-based primary
+/// row or a negative status. Scratch space must hold `t.len() + fs` entries.
+pub fn libsais_bwt_cyclic_ctx(
+    ctx: &mut Context,
+    t: &[u8],
+    u: &mut [u8],
+    a: &mut [SaSint],
+    fs: SaSint,
+    freq: Option<&mut [SaSint]>,
+) -> SaSint {
+    crate::cyclic::forward(t, u, a, fs, |rotated, sa| {
+        libsais_ctx(ctx, rotated, sa, fs, freq)
+    })
+    .unwrap_or_else(|status| status)
+}
+
+/// Reverses a cyclic BWT with a zero-based primary row. The rank walk is
+/// serial and uses the first `t.len()` entries of caller-provided scratch.
+pub fn libsais_unbwt_cyclic_ctx(
+    _ctx: &mut UnbwtContext,
+    t: &[u8],
+    u: &mut [u8],
+    a: &mut [SaSint],
+    freq: Option<&[SaSint]>,
+    index: SaSint,
+) -> SaSint {
+    crate::cyclic::inverse(t, u, a, freq, index).unwrap_or_else(|status| status)
 }
 
 /// Constructs the burrows-wheeler transformed string (BWT) of a given string.
@@ -13425,6 +13632,9 @@ pub fn libsais_omp(
     freq: Option<&mut [SaSint]>,
     threads: SaSint,
 ) -> SaSint {
+    if fs < 0 || sa.len() < t.len().saturating_add(fs as usize) || t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     if threads < 0 {
         return -1;
     }
@@ -13472,6 +13682,9 @@ pub fn libsais_gsa_omp(
     freq: Option<&mut [SaSint]>,
     threads: SaSint,
 ) -> SaSint {
+    if fs < 0 || sa.len() < t.len().saturating_add(fs as usize) || t.len() > SaSint::MAX as usize {
+        return -1;
+    }
     if threads < 0 || t.last().copied().unwrap_or(0) != 0 {
         return -1;
     }
@@ -13526,6 +13739,12 @@ pub fn libsais_int_omp(
     fs: SaSint,
     threads: SaSint,
 ) -> SaSint {
+    if fs < 0 || sa.len() < t.len().saturating_add(fs as usize) || t.len() > SaSint::MAX as usize {
+        return -1;
+    }
+    if t.len() > 1 && (k <= 0 || t.iter().any(|&value| value < 0 || value >= k)) {
+        return -1;
+    }
     if threads < 0 {
         return -1;
     }
@@ -13583,7 +13802,7 @@ pub fn libsais_bwt_omp(
         return n as SaSint;
     }
 
-    let threads = if threads > 0 { threads } else { 1 };
+    let threads = normalize_omp_threads(threads);
     let mut index = libsais_main(t, a, LIBSAIS_FLAGS_BWT, 0, None, fs, freq, threads);
     if index >= 0 {
         index += 1;
@@ -13805,9 +14024,7 @@ fn compute_plcp(
     for i in start..end.min(n_usize) {
         let k = usize::try_from(plcp[i]).expect("phi entry must be non-negative");
         let m = n_usize - i.max(k);
-        while l < m && t[i + l] == t[k + l] {
-            l += 1;
-        }
+        l = crate::extend_prefix::<_, false>(t, i, k, l, m);
         plcp[i] = SaSint::try_from(l).expect("LCP length must fit SaSint");
         l = l.saturating_sub(1);
     }
@@ -13834,9 +14051,7 @@ fn compute_plcp_omp(t: &[u8], plcp: &mut [SaSint], n: SaSint, threads: SaSint) {
                     let i = start + offset;
                     let k = usize::try_from(*value).expect("phi entry must be non-negative");
                     let m = n_usize - i.max(k);
-                    while l < m && t[i + l] == t[k + l] {
-                        l += 1;
-                    }
+                    l = crate::extend_prefix::<_, false>(t, i, k, l, m);
                     *value = SaSint::try_from(l).expect("LCP length must fit SaSint");
                     l = l.saturating_sub(1);
                 }
@@ -13858,9 +14073,7 @@ fn compute_plcp_gsa(
 
     for i in start..end.min(t.len()) {
         let k = usize::try_from(plcp[i]).expect("phi entry must be non-negative");
-        while t[i + l] > 0 && t[i + l] == t[k + l] {
-            l += 1;
-        }
+        l = crate::extend_prefix::<_, true>(t, i, k, l, t.len() - i.max(k));
         plcp[i] = SaSint::try_from(l).expect("LCP length must fit SaSint");
         l = l.saturating_sub(1);
     }
@@ -13886,9 +14099,7 @@ fn compute_plcp_gsa_omp(t: &[u8], plcp: &mut [SaSint], n: SaSint, threads: SaSin
                 for (offset, value) in chunk.iter_mut().enumerate() {
                     let i = start + offset;
                     let k = usize::try_from(*value).expect("phi entry must be non-negative");
-                    while t[i + l] > 0 && t[i + l] == t[k + l] {
-                        l += 1;
-                    }
+                    l = crate::extend_prefix::<_, true>(t, i, k, l, t.len() - i.max(k));
                     *value = SaSint::try_from(l).expect("LCP length must fit SaSint");
                     l = l.saturating_sub(1);
                 }
@@ -13913,9 +14124,7 @@ fn compute_plcp_int(
     for i in start..end.min(n_usize) {
         let k = usize::try_from(plcp[i]).expect("phi entry must be non-negative");
         let m = n_usize - i.max(k);
-        while l < m && t[i + l] == t[k + l] {
-            l += 1;
-        }
+        l = crate::extend_prefix::<_, false>(t, i, k, l, m);
         plcp[i] = SaSint::try_from(l).expect("LCP length must fit SaSint");
         l = l.saturating_sub(1);
     }
@@ -13942,9 +14151,7 @@ fn compute_plcp_int_omp(t: &[SaSint], plcp: &mut [SaSint], n: SaSint, threads: S
                     let i = start + offset;
                     let k = usize::try_from(*value).expect("phi entry must be non-negative");
                     let m = n_usize - i.max(k);
-                    while l < m && t[i + l] == t[k + l] {
-                        l += 1;
-                    }
+                    l = crate::extend_prefix::<_, false>(t, i, k, l, m);
                     *value = SaSint::try_from(l).expect("LCP length must fit SaSint");
                     l = l.saturating_sub(1);
                 }
@@ -13965,7 +14172,13 @@ fn compute_lcp(
     let end = start + size;
 
     for i in start..end.min(sa.len()) {
-        lcp[i] = plcp[usize::try_from(sa[i]).expect("suffix index must be non-negative")];
+        let Some(value) = usize::try_from(sa[i])
+            .ok()
+            .and_then(|index| plcp.get(index))
+        else {
+            return;
+        };
+        lcp[i] = *value;
     }
 }
 
@@ -13978,6 +14191,12 @@ pub fn compute_lcp_omp(
     n: SaSint,
     threads: SaSint,
 ) {
+    if threads <= 0
+        || usize::try_from(n).map_or(true, |size| size > sa.len().min(plcp.len()).min(lcp.len()))
+        || usize::try_from(threads).is_err()
+    {
+        return;
+    }
     if threads == 1 || n < 65_536 {
         compute_lcp(plcp, sa, lcp, 0, n as FastSint);
         return;
@@ -13995,18 +14214,14 @@ pub fn compute_lcp_omp(
             .enumerate()
             .for_each(|(chunk_index, chunk)| {
                 let start = chunk_index * chunk_size;
-                let dst_ptr = chunk.as_mut_ptr();
-                let sa_ptr = sa.as_ptr();
-                let plcp_ptr = plcp.as_ptr();
-                for offset in 0..chunk.len() {
-                    let i = start + offset;
-                    let suffix = unsafe { *sa_ptr.add(i) };
-                    let suffix =
-                        usize::try_from(suffix).expect("suffix index must be non-negative");
-                    assert!(suffix < plcp.len());
-                    unsafe {
-                        *dst_ptr.add(offset) = *plcp_ptr.add(suffix);
-                    }
+                for (out, &suffix) in chunk.iter_mut().zip(&sa[start..]) {
+                    let Some(&v) = usize::try_from(suffix)
+                        .ok()
+                        .and_then(|index| plcp.get(index))
+                    else {
+                        return;
+                    };
+                    *out = v;
                 }
             });
     });
@@ -14023,6 +14238,9 @@ pub fn compute_lcp_omp(
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
 pub fn libsais_plcp(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint {
+    if !crate::is_permutation(sa) {
+        return -1;
+    }
     if sa.len() != t.len() || plcp.len() != t.len() {
         return -1;
     }
@@ -14050,6 +14268,9 @@ pub fn libsais_plcp(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint {
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
 pub fn libsais_plcp_gsa(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint {
+    if !crate::is_permutation(sa) {
+        return -1;
+    }
     if t.last().copied().unwrap_or(0) != 0 {
         return -1;
     }
@@ -14080,6 +14301,9 @@ pub fn libsais_plcp_gsa(t: &[u8], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint 
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
 pub fn libsais_plcp_int(t: &[SaSint], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint {
+    if !crate::is_permutation(sa) {
+        return -1;
+    }
     if sa.len() != t.len() || plcp.len() != t.len() {
         return -1;
     }
@@ -14107,6 +14331,12 @@ pub fn libsais_plcp_int(t: &[SaSint], sa: &[SaSint], plcp: &mut [SaSint]) -> SaS
 /// # Returns
 /// 0 if no error occurred, -1 otherwise.
 pub fn libsais_lcp(plcp: &[SaSint], sa: &[SaSint], lcp: &mut [SaSint]) -> SaSint {
+    if sa
+        .iter()
+        .any(|&v| usize::try_from(v).map_or(true, |j| j >= plcp.len()))
+    {
+        return -1;
+    }
     if plcp.len() != sa.len() || lcp.len() != sa.len() {
         return -1;
     }
@@ -14273,6 +14503,12 @@ pub fn libsais_lcp_omp(
     lcp: &mut [SaSint],
     threads: SaSint,
 ) -> SaSint {
+    if sa
+        .iter()
+        .any(|&v| usize::try_from(v).map_or(true, |j| j >= plcp.len()))
+    {
+        return -1;
+    }
     if threads < 0 {
         return -1;
     }
@@ -14659,10 +14895,6 @@ fn unbwt_init_parallel(
     bucket2.copy_from_slice(last_bucket2);
 }
 
-fn bswap16(value: u16) -> u16 {
-    value.swap_bytes()
-}
-
 fn unbwt_resolve_symbol(bucket2: &[SaUint], fastbits: &[u16], shift: FastUint, p: SaUint) -> u16 {
     let mut c = fastbits[(p as usize) >> shift];
     while bucket2[c as usize] <= p {
@@ -14687,7 +14919,7 @@ fn unbwt_decode_1(
     for i in 0..k {
         let c0 = unbwt_resolve_symbol(bucket2, fastbits, shift, p0);
         p0 = p[p0 as usize];
-        let bytes = bswap16(c0).to_ne_bytes();
+        let bytes = c0.to_be_bytes();
         words[2 * i] = bytes[0];
         words[2 * i + 1] = bytes[1];
     }
@@ -15400,6 +15632,11 @@ fn unbwt_core(
     buckets: Option<&mut [SaUint]>,
     threads: SaSint,
 ) -> SaSint {
+    if let Some(f) = freq {
+        if !crate::matches_histogram(t, f, ALPHABET_SIZE) {
+            return -1;
+        }
+    }
     if threads > 1 && n >= 262_144 {
         unbwt_init_parallel(t, p, n, freq, i, bucket2, fastbits, buckets, threads);
     } else {
@@ -15807,7 +16044,7 @@ pub fn libsais_unbwt_aux_omp(
         }
     }
 
-    let threads = if threads > 0 { threads } else { 1 };
+    let threads = normalize_omp_threads(threads);
     let i_u32: Vec<SaUint> = i
         .iter()
         .take(sample_count)
@@ -15836,6 +16073,12 @@ fn bwt_copy_8u(u: &mut [u8], a: &[SaSint], n: SaSint) {
 /// Internal helper: bwt copy 8u (OpenMP variant).
 #[doc(hidden)]
 pub fn bwt_copy_8u_omp(u: &mut [u8], a: &[SaSint], n: SaSint, threads: SaSint) {
+    if threads <= 0
+        || usize::try_from(n).map_or(true, |size| size > u.len().min(a.len()))
+        || usize::try_from(threads).is_err()
+    {
+        return;
+    }
     if threads == 1 || n < 65_536 {
         bwt_copy_8u(u, a, n);
         return;
@@ -17996,7 +18239,9 @@ mod tests {
         let mut induction_bucket = vec![0; 2 * ALPHABET_SIZE];
         induction_bucket[buckets_index2(0, 0)] = 2;
         induction_bucket[buckets_index2(1, 0)] = 4;
-        unsafe { radix_sort_lms_suffixes_8u(&t, &SyncMutPtr::new(&mut sa), &mut induction_bucket, 4, 4) };
+        unsafe {
+            radix_sort_lms_suffixes_8u(&t, &SyncMutPtr::new(&mut sa), &mut induction_bucket, 4, 4)
+        };
         assert_eq!(&sa[..4], &[1, 3, 0, 2]);
     }
 
@@ -18555,7 +18800,16 @@ mod tests {
             },
         ];
         // SAFETY: this test owns the SA and sample destinations.
-        unsafe { partial_sorting_scan_left_to_right_8u_block_place(&SyncMutPtr::new(&mut sa), &mut buckets, 2, &cache, 2, 0) };
+        unsafe {
+            partial_sorting_scan_left_to_right_8u_block_place(
+                &SyncMutPtr::new(&mut sa),
+                &mut buckets,
+                2,
+                &cache,
+                2,
+                0,
+            )
+        };
         assert!(sa[0] != 0 || sa[1] != 0);
     }
 
@@ -18927,7 +19181,8 @@ mod tests {
         let mut sa_rust = vec![1 | SAINT_MIN, 3, 0, 0];
         let mut sa_c = sa_rust.clone();
 
-        let rust_name = unsafe { renumber_lms_suffixes_8u(&SyncMutPtr::new(&mut sa_rust), 2, 0, 0, 2) };
+        let rust_name =
+            unsafe { renumber_lms_suffixes_8u(&SyncMutPtr::new(&mut sa_rust), 2, 0, 0, 2) };
         let c_name = unsafe { probe_renumber_lms_suffixes_8u(sa_c.as_mut_ptr(), 2, 0, 0, 2) };
 
         assert_eq!(rust_name, c_name);
@@ -18949,7 +19204,8 @@ mod tests {
         let mut sa_rust = vec![0, 0, 1 | SAINT_MIN, 3];
         let mut sa_c = sa_rust.clone();
 
-        let rust_l = unsafe { gather_marked_lms_suffixes(&SyncMutPtr::new(&mut sa_rust), 2, 4, 0, 2) };
+        let rust_l =
+            unsafe { gather_marked_lms_suffixes(&SyncMutPtr::new(&mut sa_rust), 2, 4, 0, 2) };
         let c_l = unsafe { probe_gather_marked_lms_suffixes(sa_c.as_mut_ptr(), 2, 4, 0, 2) };
 
         assert_eq!(rust_l, c_l);
@@ -18983,7 +19239,15 @@ mod tests {
         let mut single = input.clone();
         let mut threaded = input;
         let mut thread_state = alloc_thread_state(4).unwrap();
-        let single_name = unsafe { renumber_lms_suffixes_8u(&SyncMutPtr::new(&mut single), m as SaSint, 0, 0, m as FastSint) };
+        let single_name = unsafe {
+            renumber_lms_suffixes_8u(
+                &SyncMutPtr::new(&mut single),
+                m as SaSint,
+                0,
+                0,
+                m as FastSint,
+            )
+        };
         let threaded_name =
             renumber_lms_suffixes_8u_omp(&mut threaded, m as SaSint, 4, &mut thread_state);
 
@@ -19009,7 +19273,15 @@ mod tests {
         let mut single = input.clone();
         let mut threaded = input;
         let mut thread_state = alloc_thread_state(4).unwrap();
-        let _ = unsafe { gather_marked_lms_suffixes(&SyncMutPtr::new(&mut single), 0, n as FastSint, 0, half_n as FastSint) };
+        let _ = unsafe {
+            gather_marked_lms_suffixes(
+                &SyncMutPtr::new(&mut single),
+                0,
+                n as FastSint,
+                0,
+                half_n as FastSint,
+            )
+        };
         gather_marked_lms_suffixes_omp(&mut threaded, n as SaSint, 0, 0, 4, &mut thread_state);
 
         assert_eq!(&threaded[n - marked_count..], &single[n - marked_count..]);
@@ -19084,7 +19356,8 @@ mod tests {
     fn renumber_distinct_lms_suffixes_32s_4k_masks_sources_and_writes_second_half() {
         let mut sa = vec![1 | SAINT_MIN, 3 | SAINT_MIN, 0, 0];
 
-        let name = unsafe { renumber_distinct_lms_suffixes_32s_4k(&SyncMutPtr::new(&mut sa), 2, 1, 0, 2) };
+        let name =
+            unsafe { renumber_distinct_lms_suffixes_32s_4k(&SyncMutPtr::new(&mut sa), 2, 1, 0, 2) };
 
         assert_eq!(name, 3);
         assert_eq!(sa[0], 1);
@@ -19098,7 +19371,9 @@ mod tests {
         let mut sa_rust = vec![1 | SAINT_MIN, 3 | SAINT_MIN, 0, 0];
         let mut sa_c = sa_rust.clone();
 
-        let rust_name = unsafe { renumber_distinct_lms_suffixes_32s_4k(&SyncMutPtr::new(&mut sa_rust), 2, 1, 0, 2) };
+        let rust_name = unsafe {
+            renumber_distinct_lms_suffixes_32s_4k(&SyncMutPtr::new(&mut sa_rust), 2, 1, 0, 2)
+        };
         let c_name =
             unsafe { probe_renumber_distinct_lms_suffixes_32s_4k(sa_c.as_mut_ptr(), 2, 1, 0, 2) };
 
@@ -19490,9 +19765,19 @@ mod tests {
                 let relative_start = thread_num * LIBSAIS_PER_THREAD_CACHE_SIZE;
                 let sa_start = block_start + relative_start;
                 // SAFETY: this test partitions both buffers by worker.
-                let sa = unsafe { sa_ptr.slice_mut(sa_start..sa_start + LIBSAIS_PER_THREAD_CACHE_SIZE) };
-                let cache = unsafe { cache_ptr.slice_mut(relative_start..relative_start + LIBSAIS_PER_THREAD_CACHE_SIZE) };
-                final_sorting_scan_left_to_right_32s_block_gather(&t, sa, cache, 0, LIBSAIS_PER_THREAD_CACHE_SIZE as FastSint);
+                let sa =
+                    unsafe { sa_ptr.slice_mut(sa_start..sa_start + LIBSAIS_PER_THREAD_CACHE_SIZE) };
+                let cache = unsafe {
+                    cache_ptr
+                        .slice_mut(relative_start..relative_start + LIBSAIS_PER_THREAD_CACHE_SIZE)
+                };
+                final_sorting_scan_left_to_right_32s_block_gather(
+                    &t,
+                    sa,
+                    cache,
+                    0,
+                    LIBSAIS_PER_THREAD_CACHE_SIZE as FastSint,
+                );
             });
         });
 
@@ -19751,9 +20036,19 @@ mod tests {
                 let relative_start = thread_num * LIBSAIS_PER_THREAD_CACHE_SIZE;
                 let sa_start = block_start + relative_start;
                 // SAFETY: this test partitions both buffers by worker.
-                let sa = unsafe { sa_ptr.slice_mut(sa_start..sa_start + LIBSAIS_PER_THREAD_CACHE_SIZE) };
-                let cache = unsafe { cache_ptr.slice_mut(relative_start..relative_start + LIBSAIS_PER_THREAD_CACHE_SIZE) };
-                final_sorting_scan_right_to_left_32s_block_gather(&t, sa, cache, 0, LIBSAIS_PER_THREAD_CACHE_SIZE as FastSint);
+                let sa =
+                    unsafe { sa_ptr.slice_mut(sa_start..sa_start + LIBSAIS_PER_THREAD_CACHE_SIZE) };
+                let cache = unsafe {
+                    cache_ptr
+                        .slice_mut(relative_start..relative_start + LIBSAIS_PER_THREAD_CACHE_SIZE)
+                };
+                final_sorting_scan_right_to_left_32s_block_gather(
+                    &t,
+                    sa,
+                    cache,
+                    0,
+                    LIBSAIS_PER_THREAD_CACHE_SIZE as FastSint,
+                );
             });
         });
 
@@ -20047,7 +20342,16 @@ mod tests {
         let mut t = vec![0, 0, 0, 0];
         let mut sa = vec![0, 2, -1, 5];
 
-        let f = unsafe { renumber_unique_and_nonunique_lms_suffixes_32s(&SyncMutPtr::new(&mut t), &SyncMutPtr::new(&mut sa), 2, 0, 0, 2) };
+        let f = unsafe {
+            renumber_unique_and_nonunique_lms_suffixes_32s(
+                &SyncMutPtr::new(&mut t),
+                &SyncMutPtr::new(&mut sa),
+                2,
+                0,
+                0,
+                2,
+            )
+        };
 
         assert_eq!(f, 1);
         assert_eq!(t[0], SAINT_MIN);
@@ -20062,8 +20366,16 @@ mod tests {
         let mut t_c = t_rust.clone();
         let mut sa_c = sa_rust.clone();
 
-        let rust_f =
-            unsafe { renumber_unique_and_nonunique_lms_suffixes_32s(&SyncMutPtr::new(&mut t_rust), &SyncMutPtr::new(&mut sa_rust), 2, 0, 0, 2) };
+        let rust_f = unsafe {
+            renumber_unique_and_nonunique_lms_suffixes_32s(
+                &SyncMutPtr::new(&mut t_rust),
+                &SyncMutPtr::new(&mut sa_rust),
+                2,
+                0,
+                0,
+                2,
+            )
+        };
         let c_f = unsafe {
             probe_renumber_unique_and_nonunique_lms_suffixes_32s(
                 t_c.as_mut_ptr(),
@@ -20129,14 +20441,16 @@ mod tests {
         let mut threaded_t = t;
         let mut threaded_sa = sa;
         let mut thread_state = alloc_thread_state(4).unwrap();
-        let single_f = unsafe { renumber_unique_and_nonunique_lms_suffixes_32s(
-            &SyncMutPtr::new(&mut single_t),
-            &SyncMutPtr::new(&mut single_sa),
-            m as SaSint,
-            0,
-            0,
-            m as FastSint,
-        ) };
+        let single_f = unsafe {
+            renumber_unique_and_nonunique_lms_suffixes_32s(
+                &SyncMutPtr::new(&mut single_t),
+                &SyncMutPtr::new(&mut single_sa),
+                m as SaSint,
+                0,
+                0,
+                m as FastSint,
+            )
+        };
         let threaded_f = renumber_unique_and_nonunique_lms_suffixes_32s_omp(
             &mut threaded_t,
             &mut threaded_sa,
@@ -20156,7 +20470,16 @@ mod tests {
         let mut l = 2;
         let mut r = 6;
 
-        unsafe { compact_unique_and_nonunique_lms_suffixes_32s(&SyncMutPtr::new(&mut sa), 2, &mut l, &mut r, 0, 2) };
+        unsafe {
+            compact_unique_and_nonunique_lms_suffixes_32s(
+                &SyncMutPtr::new(&mut sa),
+                2,
+                &mut l,
+                &mut r,
+                0,
+                2,
+            )
+        };
 
         assert_eq!(l, 2);
         assert_eq!(r, 6);
@@ -20284,7 +20607,17 @@ mod tests {
         let before_t = t.clone();
         let before_sa = sa.clone();
 
-        unsafe { merge_unique_lms_suffixes_32s(&SyncMutPtr::new(&mut t), &SyncMutPtr::new(&mut sa), 4, 1, 0, 0, 0) };
+        unsafe {
+            merge_unique_lms_suffixes_32s(
+                &SyncMutPtr::new(&mut t),
+                &SyncMutPtr::new(&mut sa),
+                4,
+                1,
+                0,
+                0,
+                0,
+            )
+        };
 
         assert_eq!(t, before_t);
         assert_eq!(sa, before_sa);
@@ -21092,10 +21425,10 @@ mod tests {
 mod omp_scaling_tests {
     // A reduced problem with repeated LMS names exercises recursive workspace.
     const RECURSIVE_TEXT: [u8; 73] = [
-        2, 53, 245, 195, 38, 139, 18, 22, 2, 53, 245, 195, 38, 139, 18, 23, 17, 33, 42, 226,
-            20, 70, 43, 34, 81, 48, 143, 213, 226, 20, 70, 43, 34, 81, 48, 143, 213, 136, 23, 17,
-            33, 42, 226, 20, 70, 43, 34, 81, 48, 143, 213, 226, 20, 70, 43, 34, 81, 48, 143, 213,
-            136, 163, 0, 76, 9, 136, 163, 0, 49, 9, 5, 75, 239,
+        2, 53, 245, 195, 38, 139, 18, 22, 2, 53, 245, 195, 38, 139, 18, 23, 17, 33, 42, 226, 20,
+        70, 43, 34, 81, 48, 143, 213, 226, 20, 70, 43, 34, 81, 48, 143, 213, 136, 23, 17, 33, 42,
+        226, 20, 70, 43, 34, 81, 48, 143, 213, 226, 20, 70, 43, 34, 81, 48, 143, 213, 136, 163, 0,
+        76, 9, 136, 163, 0, 49, 9, 5, 75, 239,
     ];
 
     fn reference_suffix_array(text: &[u8]) -> Vec<i32> {
@@ -21149,12 +21482,26 @@ mod omp_scaling_tests {
         let mut workspace = [0; 32];
         let mut samples = [0; 4];
         assert_eq!(
-            crate::libsais_bwt_aux(text, &mut transformed, &mut workspace, 0, None, 8, &mut samples),
+            crate::libsais_bwt_aux(
+                text,
+                &mut transformed,
+                &mut workspace,
+                0,
+                None,
+                8,
+                &mut samples
+            ),
             0
         );
         assert_eq!(
             crate::libsais_unbwt_aux_omp(
-                &transformed, &mut result, &mut workspace, None, 8, &samples, 2
+                &transformed,
+                &mut result,
+                &mut workspace,
+                None,
+                8,
+                &samples,
+                2
             ),
             0
         );
@@ -21200,7 +21547,10 @@ mod omp_scaling_tests {
     fn libsais64_omp_thread_sweep_matches_single_thread_on_large_input() {
         let text = dna_like(4_000_000, 0x9E37_79B9_7F4A_7C15);
         let mut expected = vec![0i64; text.len()];
-        assert_eq!(crate::libsais64::libsais64(&text, &mut expected, 0, None), 0);
+        assert_eq!(
+            crate::libsais64::libsais64(&text, &mut expected, 0, None),
+            0
+        );
 
         for threads in THREAD_COUNTS {
             let mut sa = vec![0i64; text.len()];
@@ -21235,7 +21585,10 @@ mod omp_scaling_tests {
         );
 
         let mut expected = vec![0i64; text.len()];
-        assert_eq!(crate::libsais64::libsais64(&text, &mut expected, 0, None), 0);
+        assert_eq!(
+            crate::libsais64::libsais64(&text, &mut expected, 0, None),
+            0
+        );
 
         for threads in THREAD_COUNTS {
             let mut sa = vec![0i64; text.len()];
@@ -21297,8 +21650,7 @@ mod omp_scaling_tests {
                 .expect("outer pool must build");
             for threads in THREAD_COUNTS {
                 let mut sa = vec![0i32; text.len()];
-                let rc =
-                    outer.install(|| crate::libsais_omp(&text, &mut sa, 0, None, threads));
+                let rc = outer.install(|| crate::libsais_omp(&text, &mut sa, 0, None, threads));
                 assert_eq!(rc, 0, "outer={outer_threads} inner={threads}");
                 assert_eq!(sa, expected, "outer={outer_threads} inner={threads}");
             }
@@ -21354,7 +21706,15 @@ mod omp_scaling_tests {
                 expected_name += i32::from(p < 0);
             }
 
-            let name = unsafe { crate::renumber_lms_suffixes_8u(&crate::SyncMutPtr::new(&mut sa), m as i32, 0, 0, m as isize) };
+            let name = unsafe {
+                crate::renumber_lms_suffixes_8u(
+                    &crate::SyncMutPtr::new(&mut sa),
+                    m as i32,
+                    0,
+                    0,
+                    m as isize,
+                )
+            };
 
             assert_eq!(name, expected_name, "m={m}");
             assert_eq!(&sa[m..], &expected[..], "m={m}");

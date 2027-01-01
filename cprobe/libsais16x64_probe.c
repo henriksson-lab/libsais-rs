@@ -579,7 +579,7 @@ int64_t probe_libsais16x64_count_and_gather_lms_suffixes_16u_omp(
     int64_t * buckets,
     int64_t threads
 ) {
-    return libsais16x64_count_and_gather_lms_suffixes_16u_omp(T, SA, n, buckets, threads, NULL);
+    return libsais16x64_count_and_gather_lms_suffixes_16u_omp(T, SA, n, buckets, &threads, NULL);
 }
 
 void probe_libsais16x64_radix_sort_lms_suffixes_16u_omp(

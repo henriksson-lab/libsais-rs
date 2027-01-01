@@ -110,7 +110,10 @@ mod imp {
     }
 
     pub fn report() {
-        println!("rayon pools built: {} (phase times are exclusive of nested phases)", POOL_BUILDS.load(Ordering::Relaxed));
+        println!(
+            "rayon pools built: {} (phase times are exclusive of nested phases)",
+            POOL_BUILDS.load(Ordering::Relaxed)
+        );
         for (i, phase) in PHASES.iter().enumerate() {
             let nanos = NANOS[i].load(Ordering::Relaxed);
             let calls = CALLS[i].load(Ordering::Relaxed);
@@ -124,7 +127,9 @@ mod imp {
                 calls
             );
         }
-        let total: u64 = (0..PHASES.len()).map(|i| NANOS[i].load(Ordering::Relaxed)).sum();
+        let total: u64 = (0..PHASES.len())
+            .map(|i| NANOS[i].load(Ordering::Relaxed))
+            .sum();
         println!("{:<22} {:>9.3} s", "phases total", total as f64 / 1e9);
     }
 }

@@ -1,5 +1,5 @@
 //! Rust translation of upstream [libsais](https://github.com/IlyaGrebnov/libsais)
-//! 2.10.4 by Ilya Grebnov.
+//! 2.12.3 by Ilya Grebnov.
 //!
 //! This module exposes the 16-bit alphabet suffix array, BWT, unBWT, PLCP and
 //! LCP entry points (mirroring `libsais16.h`).
@@ -114,7 +114,7 @@ pub fn unbwt_free_ctx(_ctx: UnbwtContext) {}
 
 fn normalize_threads(threads: SaSint) -> SaSint {
     if threads > 0 {
-        threads
+        threads.min(crate::worker_limit() as SaSint)
     } else {
         1
     }
@@ -2446,7 +2446,7 @@ fn partial_sorting_shift_markers_32s_6k_omp(
                 let end = (buckets_ref[buckets_index4(c_usize, 0)]) as usize;
                 let start = (temp_bucket_ref[buckets_index2(c_usize - 1, 0)]) as usize;
                 if end <= start {
-                    c -= thread_count as isize * 1;
+                    c -= thread_count as isize;
                     continue;
                 }
                 // SAFETY: bucket intervals for distinct symbols are disjoint.
@@ -9334,7 +9334,7 @@ fn main_32s_recursion(
             }
         }
 
-        return 0;
+        0
     } else if k > 0 && n <= SAINT_MAX / 2 && ((fs / k) >= 4 || (local_buffer_size / k) >= 4) {
         let k_usize = usize::try_from(k).expect("k must be non-negative");
         let alignment = if fs >= 1024 && ((fs - 1024) / k) >= 4 {
@@ -9471,7 +9471,7 @@ fn main_32s_recursion(
             induce_final_order_32s_4k(t, sa, n, k, buckets, threads, thread_state);
         }
 
-        return 0;
+        0
     } else if k > 0 && ((fs / k) >= 2 || (local_buffer_size / k) >= 2) {
         let k_usize = usize::try_from(k).expect("k must be non-negative");
         let alignment = if fs >= 1024 && ((fs - 1024) / k) >= 2 {
@@ -9980,6 +9980,10 @@ fn main_16u_ctx(
 }
 
 fn main_int(t: &mut [SaSint], sa: &mut [SaSint], k: SaSint, fs: SaSint, threads: SaSint) -> SaSint {
+    if let Some((mut ranks, alphabet)) = crate::compact_sparse_alphabet(t, k) {
+        return main_int(&mut ranks, sa, alphabet, fs, threads);
+    }
+
     let threads = normalize_threads(threads);
     let mut thread_state = if threads > 1 {
         match alloc_thread_state(threads) {
@@ -10041,6 +10045,9 @@ pub fn libsais16_gsa(
 ///
 /// Returns 0 on success, -1 or -2 on error.
 pub fn libsais16_int(t: &mut [SaSint], sa: &mut [SaSint], k: SaSint, fs: SaSint) -> SaSint {
+    if t.len() > 1 && (k <= 0 || t.iter().any(|&value| value < 0 || value >= k)) {
+        return -1;
+    }
     if fs < 0
         || sa.len()
             < t.len()
@@ -10161,6 +10168,9 @@ pub fn libsais16_int_omp(
     fs: SaSint,
     threads: SaSint,
 ) -> SaSint {
+    if t.len() > 1 && (k <= 0 || t.iter().any(|&value| value < 0 || value >= k)) {
+        return -1;
+    }
     if threads < 0
         || fs < 0
         || sa.len()
@@ -11208,6 +11218,11 @@ fn unbwt_core_with_buffers(
     fastbits: &mut [u16],
     threads: SaSint,
 ) -> SaSint {
+    if let Some(f) = freq {
+        if !crate::matches_histogram(t, f, ALPHABET_SIZE) {
+            return -1;
+        }
+    }
     let n = t.len();
     let shift = unbwt_shift(n);
     if bucket2.len() < ALPHABET_SIZE || fastbits.len() < 1 + (n >> shift) {
@@ -11461,6 +11476,9 @@ pub fn libsais16_unbwt_aux_omp(
 ///
 /// Returns 0 on success, -1 on error.
 pub fn libsais16_plcp(t: &[u16], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint {
+    if !crate::is_permutation(sa) {
+        return -1;
+    }
     compute_plcp(t, sa, plcp, false)
 }
 
@@ -11472,6 +11490,9 @@ pub fn libsais16_plcp(t: &[u16], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint {
 ///
 /// Returns 0 on success, -1 on error.
 pub fn libsais16_plcp_gsa(t: &[u16], sa: &[SaSint], plcp: &mut [SaSint]) -> SaSint {
+    if !crate::is_permutation(sa) {
+        return -1;
+    }
     if t.last().copied().unwrap_or(0) != 0 {
         -1
     } else {
@@ -11763,6 +11784,9 @@ pub fn libsais16_plcp_omp(
     plcp: &mut [SaSint],
     threads: SaSint,
 ) -> SaSint {
+    if !crate::is_permutation(sa) {
+        return -1;
+    }
     if threads < 0 {
         return -1;
     }
@@ -11798,6 +11822,9 @@ pub fn libsais16_plcp_gsa_omp(
     plcp: &mut [SaSint],
     threads: SaSint,
 ) -> SaSint {
+    if !crate::is_permutation(sa) {
+        return -1;
+    }
     if threads < 0 {
         return -1;
     }

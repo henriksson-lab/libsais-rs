@@ -2,8 +2,10 @@
 
 `libsais-rs` is a Rust translation of [`IlyaGrebnov/libsais`](https://github.com/IlyaGrebnov/libsais) for suffix array construction and related transforms.
 
-This crate currently tracks upstream `libsais` version `2.10.4`. 
+The current development version targets [libsais 2.12.3](https://github.com/IlyaGrebnov/libsais/tree/9dfb327003f4fd62a649ff31e5538e7f7b734cba).
+See [implementation differences](DEVIATIONS.md) and [upstream review](UPSTREAM_BUGS.md).
 
+* 2027-01-01 — **0.4.0 (unreleased)** adds cyclic BWT, reuses 64-bit suffix-array storage for smaller indexes, and checks integer alphabets, transform frequencies and worker counts.
 * **0.3.0 (unreleased)** fixes unsafe cache placement and mutable aliasing in threaded and recursive code. The placement loop still runs in one pass. The 32-bit and 64-bit parallel PLCP APIs now require callers to guarantee that the input suffix array is an in-bounds permutation. See the [changelog](CHANGELOG.md#030-unreleased) and [issue #7](https://github.com/henriksson-lab/libsais-rs/issues/7).
 * 2026-11-18: 0.2.4 fixes mutable aliasing during suffix-array recursion reported by Miri Tree Borrows ([#6](https://github.com/henriksson-lab/libsais-rs/issues/6)).
 * 2026-08-01: Added CI
@@ -27,7 +29,7 @@ This crate currently tracks upstream `libsais` version `2.10.4`.
 
 ```toml
 [dependencies]
-libsais-rs = "0.2"
+libsais-rs = { git = "https://github.com/henriksson-lab/libsais-rs" }
 ```
 
 ```rust
@@ -52,9 +54,29 @@ Notes:
 - The 64-bit API is available as `libsais_rs::libsais64::libsais64` and uses `libsais_rs::SaSint64`.
 - 16-bit input APIs are available under `libsais_rs::libsais16` and `libsais_rs::libsais16x64`.
 
+### Cyclic BWT
+
+Use `libsais_bwt_cyclic` and `libsais_unbwt_cyclic` for rotations without a
+sentinel. The primary row is zero-based. Ordinary BWT keeps its existing
+one-based convention for nonempty input.
+
+```rust
+use libsais_rs::{libsais_bwt_cyclic, libsais_unbwt_cyclic};
+
+let input = b"banana";
+let mut work = [0; 7];
+let mut encoded = [0; 6];
+let mut decoded = [0; 6];
+let row = libsais_bwt_cyclic(input, &mut encoded, &mut work, 0, None);
+assert_eq!(row, 3);
+assert_eq!(&encoded, b"nnbaaa");
+assert_eq!(libsais_unbwt_cyclic(&encoded, &mut decoded, &mut work, None, row), 0);
+assert_eq!(&decoded, input);
+```
+
 ## Development
 
-The test suite is *differential*: every Rust function is checked against the original C implementation. See [Using the `upstream-c` feature](#using-the-upstream-c-feature) below for the prerequisites, then:
+The differential suite compares Rust results against the original C implementation. See [Using the `upstream-c` feature](#using-the-upstream-c-feature) below for the prerequisites, then:
 
 ```bash
 cargo test --features upstream-c
@@ -176,7 +198,7 @@ Requirements:
 1. The upstream C source at `./libsais/` next to `Cargo.toml`:
 
    ```bash
-   git clone --depth 1 --branch v2.10.4 https://github.com/IlyaGrebnov/libsais.git libsais
+   git clone --depth 1 --branch v2.12.3 https://github.com/IlyaGrebnov/libsais.git libsais
    ```
 
 2. GCC with OpenMP (`libgomp`). Other compilers/runtimes (clang/`libomp`, MSVC/`vcomp`) are not supported (let us know if this is a problem).
@@ -187,27 +209,29 @@ Default (no `upstream-c`) end users do not need GCC, OpenMP, or any C source —
 
 ## Threading
 
-The `*_omp` entry points take a `threads` argument mirroring the OpenMP
-`num_threads` clause upstream. The rule, since 0.2.3:
-
-* `threads >= 1` gives exactly that many rayon workers. This holds even when you
-  call from inside your own rayon pool: the requested count wins, and a pool of
-  that size is entered for the duration of the call. An ambient pool that
-  already has exactly that many workers is reused rather than rebuilt.
-* `threads == 0` uses `std::thread::available_parallelism()`.
-* `threads < 0` is an error (`-1`).
-
-**Behaviour change in 0.2.3.** Before 0.2.3 a call made from inside an existing
-rayon pool silently ignored `threads` and used the ambient pool instead. If you
-are a downstream tool that already builds its own pool, you were getting the
-ambient thread count rather than the one you asked for; you now get what you
-asked for.
-
-The pool is entered once per top-level call, and pools are cached per thread
-count, so neither a large single construction nor many small ones pay per-region
-or per-call setup.
+The byte-input suffix sort uses Rayon. A zero thread count selects
+available parallelism. Negative counts and 64-bit counts above
+`i32::MAX` return an error. For large explicit requests, the worker
+limit is the greater of 64 and available parallelism to bound scratch
+allocation. A matching ambient pool can be reused. The cyclic inverse
+uses a serial rank walk even through the threaded entry point.
 
 ## Parallel scaling
+
+On 2027-01-01 we ran the 80,177,238-byte chr21 fixture below on a shared
+Intel Xeon Gold 6138 Linux host with CPU affinity 16–35. Each cell gives
+the median wall time in seconds across three release runs. The 64-bit
+Rust and C outputs matched the Rust serial suffix array in every run.
+
+| Implementation | Serial | 4 threads | 8 threads | 16 threads |
+| --- | ---: | ---: | ---: | ---: |
+| Rust 0.4.0 | 7.38 | 4.47 | 4.16 | 3.92 |
+| C 2.12.3 | 6.04 | 3.15 | 3.60 | 9.21 |
+
+Shared host load varied. The 16-thread C runs ranged from 3.43 to 9.72 seconds.
+Use the command below with `--features upstream-c` for both implementations.
+
+### Historical Apple Silicon results
 
 80.2 MB of DNA (hg38 chr21 forward ++ reverse complement, one byte per base over
 `0..=3`, prepared by [`tools/prepare_chr21.sh`](tools/prepare_chr21.sh)). Apple
@@ -239,25 +263,16 @@ faster than 8 on this machine, which has 12 performance and 4 efficiency cores.
 
 ## Performance
 
-Original benchmark baseline: the upstream C source used through the
-`upstream-c` feature is commit `b6e52ef33fe1` (`git describe`:
-`v2.10.4-1-gb6e52ef`).
-
-The repository includes [`examples/bench_vs_c.rs`](examples/bench_vs_c.rs), which compares the current Rust translation against the upstream C implementation in a single-threaded suffix-array-construction configuration. Requires the `upstream-c` feature (see prerequisites above).
-
-Latest local snapshot, rerun 2026-07-14 at Rust repo commit
-`7ef8966377ab23341ac7a967f614034ca18b1017`:
+The single-threaded [benchmark](examples/bench_vs_c.rs) compares
+release Rust 0.4.0 with upstream C 2.12.3 on the same host as the
+scaling report. Ratios divide Rust measurements by C measurements.
+The README input is the snapshot immediately before updating the table.
 
 ```text
-README.md                            len=    8911 iter=200  rust=   0.351 ms  c=   0.286 ms  ratio= 1.23x  rust_rss=    2560 KiB  c_rss=    2240 KiB  rss_ratio= 1.14x
-libsais/src/libsais.c                len=  388397 iter= 40  rust=  10.486 ms  c=   8.316 ms  ratio= 1.26x  rust_rss=    4800 KiB  c_rss=    4160 KiB  rss_ratio= 1.15x
-generated/mixed-1MiB                 len= 1048576 iter= 10  rust=  33.932 ms  c=  28.836 ms  ratio= 1.18x  rust_rss=    8320 KiB  c_rss=    7360 KiB  rss_ratio= 1.13x
+README.md                            len=   13937 iter=200  rust=   0.955 ms  c=   0.622 ms  ratio= 1.54x  rust_rss=    2560 KiB  c_rss=    2240 KiB  rss_ratio= 1.14x
+libsais/src/libsais.c                len=  752816 iter= 10  rust=  35.916 ms  c=  32.566 ms  ratio= 1.10x  rust_rss=    6720 KiB  c_rss=    6080 KiB  rss_ratio= 1.11x
+generated/mixed-1MiB                 len= 1048576 iter= 10  rust=  76.879 ms  c=  46.403 ms  ratio= 1.66x  rust_rss=    8000 KiB  c_rss=    7360 KiB  rss_ratio= 1.09x
 ```
-
-For the rustification roll-up, the raw rows are tracked in
-`pres_rustification/benchmarks/libsais.tsv`; the aggregate uses C/Rust time
-(speedup 0.82x) and Rust/C RSS ratio (1.14x), while this README table prints
-Rust/C time as `ratio`.
 
 Command used:
 
@@ -280,4 +295,4 @@ In addition, we appreciate if you cite the paper below describing the translatio
 
 ## License
 
-Apache License 2.0.
+Apache License 2.0. Upstream C added the LLVM exceptions in 2.12.0.

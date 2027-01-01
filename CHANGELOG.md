@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+* Target libsais 2.12.3. Add all ten cyclic BWT and inverse functions,
+  including context and threaded entry points. Cyclic primary rows start
+  at zero. Existing suffix construction signatures are unchanged.
+* Check short workspaces, out-of-range suffixes, inconsistent frequencies,
+  invalid integer symbols and oversized 64-bit thread counts. Compact
+  extremely sparse integer alphabets before allocating bucket storage.
+* Reuse the caller's 64-bit workspace for 32-bit suffixes. Size byte
+  sorter caches by workload, compare PLCP prefixes in 16-byte blocks,
+  and write inverse BWT byte pairs in big-endian order on all targets.
+* Update the development C probes for the new cache and thread arguments.
+
 ## 0.3.0 (unreleased)
 
 ### Changed

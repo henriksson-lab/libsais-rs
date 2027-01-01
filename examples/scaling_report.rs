@@ -48,7 +48,10 @@ fn main() {
     let mut rc = 0;
     let serial_elapsed = run(|| rc = libsais_rs::libsais64::libsais64(&text, &mut serial, 0, None));
     assert_eq!(rc, 0, "serial construction failed");
-    println!("{:<22} {serial_elapsed:>10.2?} {:>8}  true", "serial", "1.00x");
+    println!(
+        "{:<22} {serial_elapsed:>10.2?} {:>8}  true",
+        "serial", "1.00x"
+    );
 
     let report = |label: String, elapsed: Duration, identical: bool| {
         let speedup = serial_elapsed.as_secs_f64() / elapsed.as_secs_f64();
@@ -75,13 +78,15 @@ fn main() {
                 rc = libsais_rs::libsais64::libsais64_omp(&text, &mut sa_in, 0, None, threads)
             })
         });
-        assert_eq!(rc, 0, "omp-in-pool construction failed at {threads} threads");
+        assert_eq!(
+            rc, 0,
+            "omp-in-pool construction failed at {threads} threads"
+        );
         report(format!("omp {threads} in pool"), elapsed, sa_in == serial);
     }
 
     #[cfg(feature = "upstream-c")]
     {
-
         let mut c_serial = vec![0i64; text.len()];
         let elapsed = run(|| {
             rc = libsais_rs::libsais64::libsais64_upstream_c_omp(&text, &mut c_serial, 0, None, 1)
@@ -98,8 +103,7 @@ fn main() {
                 )
             });
             assert_eq!(rc, 0, "C omp construction failed at {threads} threads");
-                report(format!("C omp {threads}"), elapsed, sa == serial);
+            report(format!("C omp {threads}"), elapsed, sa == serial);
         }
     }
-
 }

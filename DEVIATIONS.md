@@ -1,0 +1,45 @@
+# Differences from libsais
+
+- Format: 1
+- Upstream: libsais 2.12.3, commit 9dfb327003f4fd62a649ff31e5538e7f7b734cba
+- Audited: 2027-01-01, 2 rounds
+- Not covered: exhaustive instruction-level comparison, big-endian execution, inputs above 2 GiB
+
+### LIBSAIS-D001: Slice-based interface
+- Reason: safety
+- Output: none
+- Upstream: buffers and lengths are passed separately and several operations allow overlapping input and output
+- Here: slices determine lengths and transforms take distinct input and output slices
+
+The raw parallel byte and integer PLCP functions require an in-bounds
+permutation for disjoint scatter writes. See their safety documentation.
+
+### LIBSAIS-D002: Parallel scheduling
+- Reason: portability
+- Output: none
+- Upstream: OpenMP partitions blocks among workers
+- Here: Rayon schedules logical blocks and caps very large thread requests to limit scratch storage
+
+The byte-input suffix sort uses the available parallelism for zero. Some
+16-bit paths run their partitions sequentially. The Rust implementation
+retains portable kernels where the C release uses specialized vector code.
+
+### LIBSAIS-D003: Cyclic transforms
+- Reason: api
+- Output: none
+- Upstream: the final induction pass emits the cyclic BWT directly and inverse transforms can use parallel workers
+- Here: sort the least rotation in caller scratch and gather preceding symbols from the original input
+
+The inverse builds the last-to-first permutation in caller scratch. Its
+context and threaded entry points use the same serial rank walk. They
+validate the supplied histogram against the input. The primary row is
+zero-based for cyclic operations, including periodic input.
+
+### LIBSAIS-D004: Sparse integer alphabets
+- Reason: safety
+- Output: none
+- Upstream: bucket storage depends on the declared alphabet size
+- Here: for very sparse alphabets, sort the distinct values and use their ranks as symbols
+
+This keeps the bucket allocation proportional to the input length when
+the declared alphabet is extremely large. The extra sort can take O(n log n).
