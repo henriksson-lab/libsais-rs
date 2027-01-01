@@ -26,7 +26,8 @@ runs induction on one worker. For the six-bucket layout it can still
 assign names and resolve ties in parallel. On the benchmark host the
 scatter caches and histogram merges cost more than a serial scan at
 this density.
-Some 16-bit paths run their partitions sequentially. On x86-64, Rust uses
+Some 16-bit paths run their partitions sequentially. A thread count of zero means one
+thread in the 16-bit text functions and all processors in the integer ones. On x86-64, Rust uses
 baseline SSE2 for byte classification and extracting marker bits. If the
 CPU has POPCNT, the histogram kernel counts intersections of symbol and
 type masks for 64-byte windows containing only values 0 through 3. Other

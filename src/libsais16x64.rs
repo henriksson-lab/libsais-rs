@@ -906,8 +906,8 @@ fn partial_sorting_scan_left_to_right_16u_omp(
             if sa[block_start as usize] == 0 {
                 block_start += 1;
             } else {
-                let mut block_end =
-                    block_start + threads * (PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
+                let mut block_end = block_start
+                    + threads.saturating_mul(PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
                 if block_end > left_suffixes_count {
                     block_end = left_suffixes_count;
                 }
@@ -1221,7 +1221,8 @@ fn partial_sorting_scan_right_to_left_16u_omp(
             if sa[block_start as usize] == 0 {
                 block_start -= 1;
             } else {
-                let block_limit = threads * (PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
+                let block_limit =
+                    threads.saturating_mul(PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
                 let mut block_max_end = block_start - block_limit;
                 if block_max_end < scan_start {
                     block_max_end = scan_start - 1;
@@ -1451,7 +1452,8 @@ fn partial_gsa_scan_right_to_left_16u_omp(
             if sa[block_start as usize] == 0 {
                 block_start -= 1;
             } else {
-                let block_limit = threads * (PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
+                let block_limit =
+                    threads.saturating_mul(PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
                 let mut block_max_end = block_start - block_limit;
                 if block_max_end < scan_start {
                     block_max_end = scan_start - 1;
@@ -2478,8 +2480,8 @@ fn final_bwt_scan_left_to_right_16u_omp(
             if sa[block_start as usize] == 0 {
                 block_start += 1;
             } else {
-                let mut block_end =
-                    block_start + threads * (PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
+                let mut block_end = block_start
+                    + threads.saturating_mul(PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
                 if block_end > n {
                     block_end = n;
                 }
@@ -2558,8 +2560,8 @@ fn final_bwt_aux_scan_left_to_right_16u_omp(
             if sa[block_start as usize] == 0 {
                 block_start += 1;
             } else {
-                let mut block_end =
-                    block_start + threads * (PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
+                let mut block_end = block_start
+                    + threads.saturating_mul(PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
                 if block_end > n {
                     block_end = n;
                 }
@@ -2637,8 +2639,8 @@ fn final_sorting_scan_left_to_right_16u_omp(
             if sa[block_start as usize] == 0 {
                 block_start += 1;
             } else {
-                let mut block_end =
-                    block_start + threads * (PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
+                let mut block_end = block_start
+                    + threads.saturating_mul(PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
                 if block_end > n {
                     block_end = n;
                 }
@@ -3106,8 +3108,8 @@ fn final_bwt_scan_right_to_left_16u_omp(
                 index = block_start;
                 block_start -= 1;
             } else {
-                let mut block_max_end =
-                    block_start - threads * (PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
+                let mut block_max_end = block_start
+                    - threads.saturating_mul(PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
                 if block_max_end < 0 {
                     block_max_end = -1;
                 }
@@ -3247,8 +3249,8 @@ fn final_sorting_scan_right_to_left_16u_omp(
             if sa[block_start as usize] == 0 {
                 block_start -= 1;
             } else {
-                let mut block_max_end =
-                    block_start - threads * (PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
+                let mut block_max_end = block_start
+                    - threads.saturating_mul(PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
                 if block_max_end < omp_block_start {
                     block_max_end = omp_block_start - 1;
                 }
@@ -3310,8 +3312,8 @@ fn final_gsa_scan_right_to_left_16u_omp(
             if sa[block_start as usize] == 0 {
                 block_start -= 1;
             } else {
-                let mut block_max_end =
-                    block_start - threads * (PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
+                let mut block_max_end = block_start
+                    - threads.saturating_mul(PER_THREAD_CACHE_SIZE as SaSint - 16 * threads);
                 if block_max_end < omp_block_start {
                     block_max_end = omp_block_start - 1;
                 }
@@ -4113,7 +4115,7 @@ fn build_bwt(
 ///
 /// # Arguments
 /// - `T` `[0..n-1]`: The input 16-bit string.
-/// - `U` `[0..n-1]`: The output 16-bit string (can be T).
+/// - `U` `[0..n-1]`: The output 16-bit string.
 /// - `A` `[0..n-1+fs]`: The temporary array.
 /// - `n`: The length of the given 16-bit string.
 /// - `fs`: The extra space available at the end of A array (0 should be enough for most cases).
@@ -4188,7 +4190,7 @@ fn build_bwt_aux(
 ///
 /// # Arguments
 /// - `T` `[0..n-1]`: The input 16-bit string.
-/// - `U` `[0..n-1]`: The output 16-bit string (can be T).
+/// - `U` `[0..n-1]`: The output 16-bit string.
 /// - `A` `[0..n-1+fs]`: The temporary array.
 /// - `n`: The length of the given 16-bit string.
 /// - `fs`: The extra space available at the end of A array (0 should be enough for most cases).
@@ -4214,7 +4216,7 @@ pub fn libsais16x64_bwt_aux(
 ///
 /// - `ctx`: the libsais16x64 context.
 /// - `t` (`[0..n-1]`): the input 16-bit string.
-/// - `u` (`[0..n-1]`): the output 16-bit string (can alias `t`).
+/// - `u` (`[0..n-1]`): the output 16-bit string.
 /// - `a` (`[0..n-1+fs]`): the temporary array.
 /// - `fs`: extra space available at the end of `a` (0 should be enough for most cases).
 /// - `freq` (`[0..65535]`): optional output symbol frequency table.
@@ -4264,7 +4266,7 @@ pub fn libsais16x64_bwt_ctx(
 ///
 /// - `ctx`: the libsais16x64 context.
 /// - `t` (`[0..n-1]`): the input 16-bit string.
-/// - `u` (`[0..n-1]`): the output 16-bit string (can alias `t`).
+/// - `u` (`[0..n-1]`): the output 16-bit string.
 /// - `a` (`[0..n-1+fs]`): the temporary array.
 /// - `fs`: extra space available at the end of `a` (0 should be enough for most cases).
 /// - `freq` (`[0..65535]`): optional output symbol frequency table.
@@ -4326,7 +4328,7 @@ pub fn libsais16x64_bwt_aux_ctx(
 ///
 /// # Arguments
 /// - `T` `[0..n-1]`: The input 16-bit string.
-/// - `U` `[0..n-1]`: The output 16-bit string (can be T).
+/// - `U` `[0..n-1]`: The output 16-bit string.
 /// - `A` `[0..n-1+fs]`: The temporary array.
 /// - `n`: The length of the given 16-bit string.
 /// - `fs`: The extra space available at the end of A array (0 should be enough for most cases).
@@ -4354,7 +4356,7 @@ pub fn libsais16x64_bwt_omp(
 ///
 /// # Arguments
 /// - `T` `[0..n-1]`: The input 16-bit string.
-/// - `U` `[0..n-1]`: The output 16-bit string (can be T).
+/// - `U` `[0..n-1]`: The output 16-bit string.
 /// - `A` `[0..n-1+fs]`: The temporary array.
 /// - `n`: The length of the given 16-bit string.
 /// - `fs`: The extra space available at the end of A array (0 should be enough for most cases).
@@ -5041,33 +5043,35 @@ fn unbwt_decode_omp(
     let block_stride = blocks / num_threads;
     let block_remainder = blocks % num_threads;
     let u_ptr = SyncMutPtr::new(u);
-    for_each_thread(num_threads, |thread| {
-        let block_count = block_stride + usize::from(thread < block_remainder);
-        let block_start = block_stride * thread + thread.min(block_remainder);
-        let tail = if thread + 1 < num_threads {
-            r
-        } else {
-            remainder
-        };
-        let start = r * block_start;
-        let end = if thread + 1 == num_threads {
-            n
-        } else {
-            start + r * block_count
-        };
-        // SAFETY: each worker borrows its own output blocks.
-        let output = unsafe { u_ptr.slice_mut(start..end) };
-        unbwt_decode_blocks(
-            output,
-            p,
-            r,
-            &i[block_start..],
-            bucket2,
-            fastbits,
-            shift,
-            block_count,
-            tail,
-        );
+    crate::install_pool(num_threads, || {
+        for_each_thread(num_threads, |thread| {
+            let block_count = block_stride + usize::from(thread < block_remainder);
+            let block_start = block_stride * thread + thread.min(block_remainder);
+            let tail = if thread + 1 < num_threads {
+                r
+            } else {
+                remainder
+            };
+            let start = r * block_start;
+            let end = if thread + 1 == num_threads {
+                n
+            } else {
+                start + r * block_count
+            };
+            // SAFETY: each worker borrows its own output blocks.
+            let output = unsafe { u_ptr.slice_mut(start..end) };
+            unbwt_decode_blocks(
+                output,
+                p,
+                r,
+                &i[block_start..],
+                bucket2,
+                fastbits,
+                shift,
+                block_count,
+                tail,
+            );
+        })
     });
 }
 
@@ -5180,7 +5184,7 @@ fn inverse_bwt(
 ///
 /// # Arguments
 /// - `T` `[0..n-1]`: The input 16-bit string.
-/// - `U` `[0..n-1]`: The output 16-bit string (can be T).
+/// - `U` `[0..n-1]`: The output 16-bit string.
 /// - `A` `[0..n]`: The temporary array (NOTE, temporary array must be n + 1 size).
 /// - `n`: The length of the given 16-bit string.
 /// - `freq` `[0..65535]`: The input 16-bit symbol frequency table (can be NULL).
@@ -5202,7 +5206,7 @@ pub fn libsais16x64_unbwt(
 ///
 /// - `ctx`: the libsais16x64 reverse-BWT context.
 /// - `t` (`[0..n-1]`): the input 16-bit string.
-/// - `u` (`[0..n-1]`): the output 16-bit string (can alias `t`).
+/// - `u` (`[0..n-1]`): the output 16-bit string.
 /// - `a` (`[0..n]`): the temporary array (must have length `n + 1`).
 /// - `freq` (`[0..65535]`): optional input symbol frequency table.
 /// - `i`: the primary index.
@@ -5223,7 +5227,7 @@ pub fn libsais16x64_unbwt_ctx(
 ///
 /// # Arguments
 /// - `T` `[0..n-1]`: The input 16-bit string.
-/// - `U` `[0..n-1]`: The output 16-bit string (can be T).
+/// - `U` `[0..n-1]`: The output 16-bit string.
 /// - `A` `[0..n]`: The temporary array (NOTE, temporary array must be n + 1 size).
 /// - `n`: The length of the given 16-bit string.
 /// - `freq` `[0..65535]`: The input 16-bit symbol frequency table (can be NULL).
@@ -5257,7 +5261,7 @@ pub fn libsais16x64_unbwt_aux(
 ///
 /// - `ctx`: the libsais16x64 reverse-BWT context.
 /// - `t` (`[0..n-1]`): the input 16-bit string.
-/// - `u` (`[0..n-1]`): the output 16-bit string (can alias `t`).
+/// - `u` (`[0..n-1]`): the output 16-bit string.
 /// - `a` (`[0..n]`): the temporary array (must have length `n + 1`).
 /// - `freq` (`[0..65535]`): optional input symbol frequency table.
 /// - `r`: sampling rate for the auxiliary indexes (must be a power of two).
@@ -5300,7 +5304,7 @@ pub fn libsais16x64_unbwt_aux_ctx(
 ///
 /// # Arguments
 /// - `T` `[0..n-1]`: The input 16-bit string.
-/// - `U` `[0..n-1]`: The output 16-bit string (can be T).
+/// - `U` `[0..n-1]`: The output 16-bit string.
 /// - `A` `[0..n]`: The temporary array (NOTE, temporary array must be n + 1 size).
 /// - `n`: The length of the given 16-bit string.
 /// - `freq` `[0..65535]`: The input 16-bit symbol frequency table (can be NULL).
@@ -5329,7 +5333,7 @@ pub fn libsais16x64_unbwt_omp(
 ///
 /// # Arguments
 /// - `T` `[0..n-1]`: The input 16-bit string.
-/// - `U` `[0..n-1]`: The output 16-bit string (can be T).
+/// - `U` `[0..n-1]`: The output 16-bit string.
 /// - `A` `[0..n]`: The temporary array (NOTE, temporary array must be n + 1 size).
 /// - `n`: The length of the given 16-bit string.
 /// - `freq` `[0..65535]`: The input 16-bit symbol frequency table (can be NULL).
@@ -5667,7 +5671,7 @@ fn compute_lcp_omp(
 /// # Arguments
 /// - `PLCP` `[0..n-1]`: The input permuted longest common prefix array.
 /// - `SA` `[0..n-1]`: The input suffix array or generalized suffix array (GSA).
-/// - `LCP` `[0..n-1]`: The output longest common prefix array (can be SA).
+/// - `LCP` `[0..n-1]`: The output longest common prefix array.
 /// - `n`: The length of the permuted longest common prefix array and the suffix array.
 ///
 /// # Returns
@@ -5783,7 +5787,7 @@ pub fn libsais16x64_plcp_gsa_omp(
 /// # Arguments
 /// - `PLCP` `[0..n-1]`: The input permuted longest common prefix array.
 /// - `SA` `[0..n-1]`: The input suffix array or generalized suffix array (GSA).
-/// - `LCP` `[0..n-1]`: The output longest common prefix array (can be SA).
+/// - `LCP` `[0..n-1]`: The output longest common prefix array.
 /// - `n`: The length of the permuted longest common prefix array and the suffix array.
 /// - `threads`: The number of OpenMP threads to use (can be 0 for OpenMP default).
 ///

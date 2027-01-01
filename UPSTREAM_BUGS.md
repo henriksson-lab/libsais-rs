@@ -42,7 +42,8 @@ the same path. Expected: return -1, or document the requirement. The port return
 
 `libsais_plcp*` writes to `PLCP[SA[i]]` and `libsais_lcp*` reads `PLCP[SA[i]]` without checking that the entries are from 0 to
 `n - 1`. This matters if the suffix array was read from a file rather than just computed. The requirement is not documented.
-Expected: return -1, or document it. The port returns -1, also if a suffix occurs twice.
+Expected: return -1, or document it. The port returns -1; its PLCP functions also do so if
+a suffix occurs twice.
 
 ### LIBSAIS-B003: String sets with an empty string are refused without this being documented
 - Type: docs

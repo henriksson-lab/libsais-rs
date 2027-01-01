@@ -299,18 +299,18 @@ faster than 8 on this machine, which has 12 performance and 4 efficiency cores.
 
 The single-threaded [benchmark](examples/bench_vs_c.rs) checks the entire
 suffix array against C before timing each workload. These are medians of
-three release runs of `6d91c1b` on CPU 10 of the shared Xeon host above on 2027-01-01.
+three release runs of `c18ee8e` on CPU 10 of the shared Xeon host above on 2027-01-01.
 Rust used the default x86-64 target and GCC used `-march=native`. Times are
 milliseconds per construction with 32-bit indexes and no extra workspace.
 Ratios divide the median Rust time by the median C time. The README input
-comes from commit `3723add`.
+comes from the same commit.
 
 | Input | Rust 0.4.0 | C 2.12.3 | Rust / C | Rust peak KiB | C peak KiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `README.md` | 0.604 | 0.413 | 1.46x | 2,560 | 2,240 |
-| `libsais/src/libsais.c` | 24.434 | 17.590 | 1.39x | 6,720 | 6,080 |
-| `generated/mixed-1MiB` | 33.657 | 24.762 | 1.36x | 7,680 | 7,360 |
-| `generated/mixed-8MiB` | 332.415 | 266.680 | 1.25x | 43,520 | 43,200 |
+| `README.md` | 0.595 | 0.406 | 1.47x | 2,560 | 2,240 |
+| `libsais/src/libsais.c` | 23.175 | 17.930 | 1.29x | 6,400 | 6,080 |
+| `generated/mixed-1MiB` | 32.706 | 23.679 | 1.38x | 7,680 | 7,360 |
+| `generated/mixed-8MiB` | 299.962 | 247.239 | 1.21x | 43,520 | 43,200 |
 
 Reproduce the single-thread measurements with
 

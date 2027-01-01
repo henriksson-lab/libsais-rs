@@ -3475,6 +3475,7 @@ fn partial_sorting_scan_left_to_right_8u_block_prepare(
     omp_block_start: FastSint,
     omp_block_size: FastSint,
 ) -> (FastSint, FastSint) {
+    assert!(cache.len() as FastSint >= omp_block_size);
     let k_usize = usize::try_from(k).expect("k must be non-negative");
     buckets[..2 * k_usize].fill(0);
     buckets[2 * k_usize..4 * k_usize].fill(0);
@@ -4094,6 +4095,7 @@ fn partial_sorting_scan_right_to_left_8u_block_prepare(
     omp_block_start: FastSint,
     omp_block_size: FastSint,
 ) -> (FastSint, FastSint) {
+    assert!(cache.len() as FastSint >= omp_block_size);
     let k_usize = usize::try_from(k).expect("k must be non-negative");
     let (induction_bucket, distinct_names_all) = buckets.split_at_mut(2 * k_usize);
     let distinct_names = &mut distinct_names_all[..2 * k_usize];
@@ -7759,6 +7761,7 @@ fn final_sorting_scan_left_to_right_8u_block_prepare(
     omp_block_start: FastSint,
     omp_block_size: FastSint,
 ) -> FastSint {
+    assert!(cache.len() as FastSint >= omp_block_size);
     if omp_block_size <= 0 {
         return 0;
     }
@@ -8923,6 +8926,7 @@ fn final_sorting_scan_right_to_left_8u_block_prepare(
     omp_block_start: FastSint,
     omp_block_size: FastSint,
 ) -> FastSint {
+    assert!(cache.len() as FastSint >= omp_block_size);
     if omp_block_size <= 0 {
         return 0;
     }
@@ -12395,7 +12399,7 @@ pub fn libsais64_bwt_aux(
 ///
 /// - `ctx`: the libsais64 context.
 /// - `t` (`[0..n-1]`): the input string.
-/// - `u` (`[0..n-1]`): the output string (can alias `t`).
+/// - `u` (`[0..n-1]`): the output string.
 /// - `a` (`[0..n-1+fs]`): the temporary array.
 /// - `fs`: extra space available at the end of `a` (0 should be enough for most cases).
 /// - `freq` (`[0..255]`): optional output symbol frequency table.
@@ -12462,7 +12466,7 @@ pub fn libsais64_bwt_ctx(
 ///
 /// - `ctx`: the libsais64 context.
 /// - `t` (`[0..n-1]`): the input string.
-/// - `u` (`[0..n-1]`): the output string (can alias `t`).
+/// - `u` (`[0..n-1]`): the output string.
 /// - `a` (`[0..n-1+fs]`): the temporary array.
 /// - `fs`: extra space available at the end of `a` (0 should be enough for most cases).
 /// - `freq` (`[0..255]`): optional output symbol frequency table.
@@ -15024,7 +15028,7 @@ pub fn libsais64_unbwt(
 ///
 /// - `ctx`: the libsais64 reverse-BWT context.
 /// - `t` (`[0..n-1]`): the input string.
-/// - `u` (`[0..n-1]`): the output string (can alias `t`).
+/// - `u` (`[0..n-1]`): the output string.
 /// - `a` (`[0..n]`): the temporary array (must have length `n + 1`).
 /// - `freq` (`[0..255]`): optional input symbol frequency table.
 /// - `i`: the primary index.
@@ -15121,7 +15125,7 @@ pub fn libsais64_unbwt_aux(
 ///
 /// - `ctx`: the libsais64 reverse-BWT context.
 /// - `t` (`[0..n-1]`): the input string.
-/// - `u` (`[0..n-1]`): the output string (can alias `t`).
+/// - `u` (`[0..n-1]`): the output string.
 /// - `a` (`[0..n]`): the temporary array (must have length `n + 1`).
 /// - `freq` (`[0..255]`): optional input symbol frequency table.
 /// - `r`: sampling rate for the auxiliary indexes (must be a power of two).
@@ -15337,7 +15341,7 @@ pub fn bwt_copy_8u_omp(u: &mut [u8], a: &[SaSint], n: SaSint, threads: SaSint) {
     assert!(a.len() >= n_usize);
     let threads_usize = usize::try_from(threads).expect("threads must be non-negative");
     let chunk_size = ((n_usize / threads_usize) & !15usize).max(16);
-    run_rayon_with_threads(threads_usize, || {
+    crate::install_pool(threads_usize, || {
         u[..n_usize]
             .par_chunks_mut(chunk_size)
             .enumerate()

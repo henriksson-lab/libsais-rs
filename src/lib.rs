@@ -211,6 +211,7 @@ pub const LIBSAIS_FLAGS_GSA: SaSint = 2;
 /// futex-deadlock symptom previously seen by downstream callers running
 /// libsais inside their own rayon pool).
 pub(crate) fn install_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
+    let threads = threads.min(worker_limit());
     if threads <= 1 {
         return f();
     }
@@ -4061,6 +4062,7 @@ fn partial_sorting_scan_left_to_right_8u_block_prepare(
     omp_block_start: FastSint,
     omp_block_size: FastSint,
 ) -> (FastSint, FastSint) {
+    assert!(cache.len() as FastSint >= omp_block_size);
     let k_usize = usize::try_from(k).expect("k must be non-negative");
     buckets[..2 * k_usize].fill(0);
     buckets[2 * k_usize..4 * k_usize].fill(0);
@@ -4640,6 +4642,7 @@ fn partial_sorting_scan_right_to_left_8u_block_prepare(
     omp_block_start: FastSint,
     omp_block_size: FastSint,
 ) -> (FastSint, FastSint) {
+    assert!(cache.len() as FastSint >= omp_block_size);
     let k_usize = usize::try_from(k).expect("k must be non-negative");
     let (induction_bucket, distinct_names_all) = buckets.split_at_mut(2 * k_usize);
     let distinct_names = &mut distinct_names_all[..2 * k_usize];
@@ -8685,6 +8688,7 @@ fn final_sorting_scan_left_to_right_8u_block_prepare(
     omp_block_start: FastSint,
     omp_block_size: FastSint,
 ) -> FastSint {
+    assert!(cache.len() as FastSint >= omp_block_size);
     if omp_block_size <= 0 {
         return 0;
     }
@@ -10057,6 +10061,7 @@ fn final_sorting_scan_right_to_left_8u_block_prepare(
     omp_block_start: FastSint,
     omp_block_size: FastSint,
 ) -> FastSint {
+    assert!(cache.len() as FastSint >= omp_block_size);
     if omp_block_size <= 0 {
         return 0;
     }
@@ -13287,7 +13292,7 @@ pub fn libsais_unbwt_cyclic_ctx(
 ///
 /// # Arguments
 /// - `T`: [0..n-1] The input string.
-/// - `U`: [0..n-1] The output string (can be T).
+/// - `U`: [0..n-1] The output string.
 /// - `A`: [0..n-1+fs] The temporary array.
 /// - `n`: The length of the given string.
 /// - `fs`: The extra space available at the end of A array (0 should be enough for most cases).
@@ -13353,7 +13358,7 @@ pub fn libsais_bwt(
 ///
 /// # Arguments
 /// - `T`: [0..n-1] The input string.
-/// - `U`: [0..n-1] The output string (can be T).
+/// - `U`: [0..n-1] The output string.
 /// - `A`: [0..n-1+fs] The temporary array.
 /// - `n`: The length of the given string.
 /// - `fs`: The extra space available at the end of A array (0 should be enough for most cases).
@@ -13430,7 +13435,7 @@ pub fn libsais_bwt_aux(
 /// # Arguments
 /// - `ctx`: The libsais context.
 /// - `T`: [0..n-1] The input string.
-/// - `U`: [0..n-1] The output string (can be T).
+/// - `U`: [0..n-1] The output string.
 /// - `A`: [0..n-1+fs] The temporary array.
 /// - `n`: The length of the given string.
 /// - `fs`: The extra space available at the end of A array (0 should be enough for most cases).
@@ -13503,7 +13508,7 @@ pub fn libsais_bwt_ctx(
 /// # Arguments
 /// - `ctx`: The libsais context.
 /// - `T`: [0..n-1] The input string.
-/// - `U`: [0..n-1] The output string (can be T).
+/// - `U`: [0..n-1] The output string.
 /// - `A`: [0..n-1+fs] The temporary array.
 /// - `n`: The length of the given string.
 /// - `fs`: The extra space available at the end of A array (0 should be enough for most cases).
@@ -13750,7 +13755,7 @@ pub fn libsais_int_omp(
 ///
 /// # Arguments
 /// - `T`: [0..n-1] The input string.
-/// - `U`: [0..n-1] The output string (can be T).
+/// - `U`: [0..n-1] The output string.
 /// - `A`: [0..n-1+fs] The temporary array.
 /// - `n`: The length of the given string.
 /// - `fs`: The extra space available at the end of A array (0 should be enough for most cases).
@@ -13819,7 +13824,7 @@ pub fn libsais_bwt_omp(
 ///
 /// # Arguments
 /// - `T`: [0..n-1] The input string.
-/// - `U`: [0..n-1] The output string (can be T).
+/// - `U`: [0..n-1] The output string.
 /// - `A`: [0..n-1+fs] The temporary array.
 /// - `n`: The length of the given string.
 /// - `fs`: The extra space available at the end of A array (0 should be enough for most cases).
@@ -14384,7 +14389,7 @@ pub fn libsais_plcp_int(t: &[SaSint], sa: &[SaSint], plcp: &mut [SaSint]) -> SaS
 /// # Arguments
 /// - `PLCP`: [0..n-1] The input permuted longest common prefix array.
 /// - `SA`: [0..n-1] The input suffix array or generalized suffix array (GSA).
-/// - `LCP`: [0..n-1] The output longest common prefix array (can be SA).
+/// - `LCP`: [0..n-1] The output longest common prefix array.
 /// - `n`: The length of the permuted longest common prefix array and the suffix array.
 ///
 /// # Returns
@@ -14569,7 +14574,7 @@ pub fn libsais_plcp_int_omp(
 /// # Arguments
 /// - `PLCP`: [0..n-1] The input permuted longest common prefix array.
 /// - `SA`: [0..n-1] The input suffix array or generalized suffix array (GSA).
-/// - `LCP`: [0..n-1] The output longest common prefix array (can be SA).
+/// - `LCP`: [0..n-1] The output longest common prefix array.
 /// - `n`: The length of the permuted longest common prefix array and the suffix array.
 /// - `threads`: The number of OpenMP threads to use (can be 0 for OpenMP default).
 ///
@@ -15825,7 +15830,7 @@ fn unbwt_main_ctx(
 ///
 /// # Arguments
 /// - `T`: [0..n-1] The input string.
-/// - `U`: [0..n-1] The output string (can be T).
+/// - `U`: [0..n-1] The output string.
 /// - `A`: [0..n] The temporary array (NOTE, temporary array must be n + 1 size).
 /// - `n`: The length of the given string.
 /// - `freq`: [0..255] The input symbol frequency table (can be NULL).
@@ -15858,7 +15863,7 @@ pub fn libsais_unbwt(
 /// # Arguments
 /// - `ctx`: The libsais reverse BWT context.
 /// - `T`: [0..n-1] The input string.
-/// - `U`: [0..n-1] The output string (can be T).
+/// - `U`: [0..n-1] The output string.
 /// - `A`: [0..n] The temporary array (NOTE, temporary array must be n + 1 size).
 /// - `n`: The length of the given string.
 /// - `freq`: [0..255] The input symbol frequency table (can be NULL).
@@ -15892,7 +15897,7 @@ pub fn libsais_unbwt_ctx(
 ///
 /// # Arguments
 /// - `T`: [0..n-1] The input string.
-/// - `U`: [0..n-1] The output string (can be T).
+/// - `U`: [0..n-1] The output string.
 /// - `A`: [0..n] The temporary array (NOTE, temporary array must be n + 1 size).
 /// - `n`: The length of the given string.
 /// - `freq`: [0..255] The input symbol frequency table (can be NULL).
@@ -15965,7 +15970,7 @@ pub fn libsais_unbwt_aux(
 /// # Arguments
 /// - `ctx`: The libsais reverse BWT context.
 /// - `T`: [0..n-1] The input string.
-/// - `U`: [0..n-1] The output string (can be T).
+/// - `U`: [0..n-1] The output string.
 /// - `A`: [0..n] The temporary array (NOTE, temporary array must be n + 1 size).
 /// - `n`: The length of the given string.
 /// - `freq`: [0..255] The input symbol frequency table (can be NULL).
@@ -16055,7 +16060,7 @@ pub fn unbwt_create_ctx_omp(threads: SaSint) -> Option<UnbwtContext> {
 ///
 /// # Arguments
 /// - `T`: [0..n-1] The input string.
-/// - `U`: [0..n-1] The output string (can be T).
+/// - `U`: [0..n-1] The output string.
 /// - `A`: [0..n] The temporary array (NOTE, temporary array must be n + 1 size).
 /// - `n`: The length of the given string.
 /// - `freq`: [0..255] The input symbol frequency table (can be NULL).
@@ -16090,7 +16095,7 @@ pub fn libsais_unbwt_omp(
 ///
 /// # Arguments
 /// - `T`: [0..n-1] The input string.
-/// - `U`: [0..n-1] The output string (can be T).
+/// - `U`: [0..n-1] The output string.
 /// - `A`: [0..n] The temporary array (NOTE, temporary array must be n + 1 size).
 /// - `n`: The length of the given string.
 /// - `freq`: [0..255] The input symbol frequency table (can be NULL).
@@ -16195,7 +16200,7 @@ pub fn bwt_copy_8u_omp(u: &mut [u8], a: &[SaSint], n: SaSint, threads: SaSint) {
     assert!(a.len() >= n_usize);
     let threads_usize = usize::try_from(threads).expect("threads must be non-negative");
     let chunk_size = ((n_usize / threads_usize) & !15usize).max(16);
-    run_rayon_with_threads(threads_usize, || {
+    crate::install_pool(threads_usize, || {
         u[..n_usize]
             .par_chunks_mut(chunk_size)
             .enumerate()
