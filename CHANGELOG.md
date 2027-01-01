@@ -2,6 +2,11 @@
 
 ## 0.4.0 (unreleased)
 
+* Speed up parallel induction by checking groups of suffix slots and
+  using bucket heads to find long blocks. Prefetch symbols during
+  recursive sorting and merge worker counts directly into the last row.
+  Widen packed indexes in parallel for large 64-bit outputs. Count
+  only newly built Rayon pools in the developer profiler.
 * Fix parallel reverse placement when a worker has only one or two
   suffixes to write. The previous loop could consume stale cache entries
   and corrupt the suffix array. Workers now place only their counted

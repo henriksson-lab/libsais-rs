@@ -20,8 +20,11 @@ permutation for disjoint scatter writes. See their safety documentation.
 - Upstream: OpenMP partitions blocks among workers
 - Here: Rayon schedules logical blocks and caps very large thread requests to limit scratch storage
 
-The byte-input suffix sort uses the available parallelism for zero. Some
-16-bit paths run their partitions sequentially. On x86-64, Rust uses
+The byte-input suffix sort uses the available parallelism for zero.
+The 32-bit sorter switches to one worker when there are fewer than
+eight suffixes per alphabet symbol. At that density, the worker caches
+and histogram merges cost more than a serial pass on the benchmark host.
+Some 16-bit paths run their partitions sequentially. On x86-64, Rust uses
 baseline SSE2 for byte classification and extracting marker bits. Other
 targets keep the scalar implementation of these operations. Upstream C
 also provides additional architecture-specific vector kernels.

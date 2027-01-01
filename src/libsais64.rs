@@ -12528,6 +12528,67 @@ fn libsais64_new_32bit_fs(n: usize, fs: SaSint) -> Option<i32> {
     i32::try_from(new_fs).ok()
 }
 
+/// Widen packed native-endian indices without a second output buffer.
+/// The upper half is free after each split. Its source is wholly in the
+/// lower half, even when the remaining length is odd.
+fn widen_suffixes(mut sa: &mut [i64], parallel: bool) {
+    while sa.len() >= 65536 {
+        let n = sa.len();
+        let mid = n.div_ceil(2);
+        let (packed, output) = sa.split_at_mut(mid);
+        // SAFETY: i64 storage is aligned for u32 and every bit pattern
+        // is valid. Only the disjoint output slice is written here.
+        let (prefix, words, _) = unsafe { packed.align_to::<u32>() };
+        assert!(prefix.is_empty());
+        let source = &words[mid..n];
+        let widen = |(dst, src): (&mut [i64], &[u32])| {
+            for (slot, &index) in dst.iter_mut().zip(src) {
+                *slot = i64::from(index);
+            }
+        };
+        if parallel {
+            output
+                .par_chunks_mut(16384)
+                .zip(source.par_chunks(16384))
+                .for_each(widen);
+        } else {
+            widen((output, source));
+        }
+        sa = packed;
+    }
+    // Only the small overlapping prefix needs a backward scalar pass.
+    for i in (0..sa.len()).rev() {
+        let word = sa[i / 2] as u64;
+        let high = (i & 1 != 0) ^ cfg!(target_endian = "big");
+        sa[i] = SaSint::from((word >> (32 * usize::from(high))) as u32);
+    }
+}
+
+#[test]
+fn widening_preserves_odd_halves_and_guard_slots() {
+    for n in [65535, 65536, 65537, 131071, 131073, 262149] {
+        for parallel in [false, true] {
+            let mut storage = vec![-1i64; n + 2];
+            let value = |i: usize| (i as u32).wrapping_mul(65537) & i32::MAX as u32;
+            for (i, pair) in storage[..n.div_ceil(2)].iter_mut().enumerate() {
+                let [a, b] = [value(2 * i), value(2 * i + 1)];
+                let (lo, hi) = if cfg!(target_endian = "little") {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                *pair = i64::from(lo) | (i64::from(hi) << 32);
+            }
+            crate::install_pool(3, || widen_suffixes(&mut storage[..n], parallel));
+            assert!(storage[..n]
+                .iter()
+                .enumerate()
+                .all(|(i, &x)| x == i64::from(value(i))));
+            assert_eq!(storage[n..], [-1, -1]);
+        }
+    }
+}
+
 fn libsais64_run_32bit_omp(
     t: &[u8],
     sa: &mut [SaSint],
@@ -12566,12 +12627,13 @@ fn libsais64_run_32bit_omp(
     };
 
     if index >= 0 {
-        // Widen from the back so writing sa[i] never overwrites a packed
-        // index we still need. Native byte order determines each half.
-        for i in (0..t.len()).rev() {
-            let word = sa[i / 2] as u64;
-            let high = (i & 1 != 0) ^ cfg!(target_endian = "big");
-            sa[i] = SaSint::from((word >> (32 * usize::from(high))) as u32);
+        let parallel = threads > 1 && t.len() >= 65536;
+        if parallel {
+            crate::install_pool(threads as usize, || {
+                widen_suffixes(&mut sa[..t.len()], true)
+            });
+        } else {
+            widen_suffixes(&mut sa[..t.len()], false);
         }
     }
 

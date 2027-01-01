@@ -224,11 +224,28 @@ Rust and C outputs matched the Rust serial suffix array in every run.
 
 | Implementation | Serial | 4 threads | 8 threads | 16 threads |
 | --- | ---: | ---: | ---: | ---: |
-| Rust 0.4.0 | 5.11 | 3.39 | 2.87 | 2.95 |
-| C 2.12.3 | 4.25 | 1.90 | 1.67 | 1.45 |
+| Rust 0.4.0 | 4.34 | 2.64 | 2.06 | 2.15 |
+| C 2.12.3 | 3.75 | 1.80 | 1.37 | 1.20 |
 
-Shared host load varied. The 16-thread C runs ranged from 1.20 to 2.18 seconds.
-Use the command below with `--features upstream-c` for both implementations.
+In a separate eight-thread comparison pinned to CPUs 16–23, we ran
+three pairs of release builds, reversing the order in the middle pair.
+Median Rust time fell from 3.19 s at `326cb8b` to 2.17 s, a 32% reduction.
+Every run checked the full suffix array. Host load varied between runs.
+
+The parallel byte sorter checks groups of slots for empty positions.
+During the final forward pass it uses bucket heads to skip long occupied
+runs. For 64-bit output, it widens disjoint ranges of packed indexes in
+parallel, reusing the output buffer.
+
+To reproduce the table on Linux with the upstream checkout in place, run
+
+```bash
+bash tools/prepare_chr21.sh /tmp/libsais-bench
+cargo build --release --example scaling_report --features upstream-c
+for run in 1 2 3; do
+    taskset -c 16-35 target/release/examples/scaling_report /tmp/libsais-bench/chr21.0123 4 8 16
+done
+```
 
 ### Historical Apple Silicon results
 
@@ -264,7 +281,7 @@ faster than 8 on this machine, which has 12 performance and 4 efficiency cores.
 
 The single-threaded [benchmark](examples/bench_vs_c.rs) checks the entire
 suffix array against C before timing each workload. These are medians of
-three release runs on CPU 10 of the shared Xeon host above on 2027-01-01.
+three release runs at `326cb8b` on CPU 10 of the shared Xeon host above on 2027-01-01.
 Rust used the default x86-64 target and GCC used `-march=native`. Times are
 milliseconds per construction with 32-bit indexes and no extra workspace.
 Ratios divide the median Rust time by the median C time. The README input
