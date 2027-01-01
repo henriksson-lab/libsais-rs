@@ -61,7 +61,7 @@ This keeps the bucket allocation proportional to the input length when
 the declared alphabet is extremely large. The extra sort can take O(n log n).
 
 ### LIBSAIS-D005: Sparse ties and cached induction
-- Reason: implementation
+- Reason: performance
 - Output: none
 - Upstream: samples denser ties and can distribute tied groups across OpenMP workers
 - Here: the 32-bit core splits sparse ties at group boundaries and uses ordinary SA-IS for denser ties
@@ -73,3 +73,9 @@ the sorter retains or restores the dense names before
 recursing. The integer final scan builds one mask per 64 cached entries
 as it reaches them. The C implementation prepares masks ahead of time
 and selects a scan based on the number of sign changes.
+
+### LIBSAIS-D006: Frequency table of the inverse BWT is checked
+- Reason: safety
+- Output: none
+- Upstream: a table that does not match the input is used unchecked in single-threaded calls; the README states that it must match
+- Here: a table that does not match returns -1
