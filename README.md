@@ -224,17 +224,26 @@ Rust and C outputs matched the Rust serial suffix array in every run.
 
 | Implementation | Serial | 4 threads | 8 threads | 16 threads |
 | --- | ---: | ---: | ---: | ---: |
-| Rust 0.4.0 | 4.42 | 2.20 | 1.74 | 1.67 |
-| C 2.12.3 | 4.10 | 1.84 | 1.36 | 1.20 |
+| Rust 0.4.0 | 4.81 | 2.71 | 2.42 | 1.91 |
+| C 2.12.3 | 4.41 | 2.22 | 1.67 | 1.44 |
 
-Eight-thread runs ranged from 1.71 to 1.90 s for Rust and 1.33 to 1.37 s
-for C. The serial runs varied more, from 4.04 to 4.46 s for Rust and
-3.70 to 4.66 s for C. These measurements include host contention.
+Host load was high during this sweep. The four-thread Rust runs ranged
+from 2.63 to 5.45 s. At eight threads Rust took 1.86–2.46 s and C took
+1.49–1.79 s.
+
+For a separate eight-thread comparison on CPUs 16–23, we ran three
+pairs of builds and reversed their order in the middle pair. Median
+time was 2.46 s at `6d91c1b` and 2.07 s after the changes below.
+The new build was faster in two pairs. All outputs matched. C ranged
+from 1.61 to 6.03 s across the six runs, so the exact speedup is uncertain.
 
 The byte sorter gathers suffixes directly into the tail while other
 workers clear the prefix. It resolves sparse ties by comparing subsequent
 names within a bounded work budget. On this fixture that lets the sorter
 finish a level with 1,411,148 suffixes without further recursion.
+Each worker processes complete groups of ties. With enough free space they
+pack names directly into the final output ranges. Otherwise a backwards
+scan handles overlap without cloning half the reduced input.
 The final integer scan uses a 64-bit mask to skip inactive cache entries.
 For 64-bit output, workers widen disjoint ranges of packed indexes in place.
 
@@ -282,7 +291,7 @@ faster than 8 on this machine, which has 12 performance and 4 efficiency cores.
 
 The single-threaded [benchmark](examples/bench_vs_c.rs) checks the entire
 suffix array against C before timing each workload. These are medians of
-three release runs on CPU 10 of the shared Xeon host above on 2027-01-01.
+three release runs of `6d91c1b` on CPU 10 of the shared Xeon host above on 2027-01-01.
 Rust used the default x86-64 target and GCC used `-march=native`. Times are
 milliseconds per construction with 32-bit indexes and no extra workspace.
 Ratios divide the median Rust time by the median C time. The README input

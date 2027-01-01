@@ -2,6 +2,11 @@
 
 ## 0.4.0 (unreleased)
 
+* Resolve independent groups of tied suffixes in parallel. Use smaller
+  blocks for integer induction and compact names directly into the
+  output when space permits. The overlapping path now scans backwards
+  in place, removing a temporary copy of half the reduced input.
+
 * Resolve sparse ties before recursing in the 32-bit core. Skip inactive
   cache entries during final induction and share the forward and reverse
   scan logic. Gather byte suffixes into disjoint output slices while

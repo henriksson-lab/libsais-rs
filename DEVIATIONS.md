@@ -21,9 +21,11 @@ permutation for disjoint scatter writes. See their safety documentation.
 - Here: Rayon schedules logical blocks and caps very large thread requests to limit scratch storage
 
 The byte-input suffix sort uses the available parallelism for zero.
-The 32-bit sorter switches to one worker when there are fewer than
-eight suffixes per alphabet symbol. At that density, the worker caches
-and histogram merges cost more than a serial pass on the benchmark host.
+With fewer than eight suffixes per alphabet symbol, the 32-bit core
+runs induction on one worker. For the six-bucket layout it can still
+assign names and resolve ties in parallel. On the benchmark host the
+scatter caches and histogram merges cost more than a serial scan at
+this density.
 Some 16-bit paths run their partitions sequentially. On x86-64, Rust uses
 baseline SSE2 for byte classification and extracting marker bits. Other
 targets keep the scalar implementation of these operations. Upstream C
@@ -53,10 +55,12 @@ the declared alphabet is extremely large. The extra sort can take O(n log n).
 - Reason: implementation
 - Output: none
 - Upstream: samples denser ties and can distribute tied groups across OpenMP workers
-- Here: the 32-bit core tries the sparse case serially and uses ordinary SA-IS for denser ties
+- Here: the 32-bit core splits sparse ties at group boundaries and uses ordinary SA-IS for denser ties
 
-Groups use the caller's free suffix-array slots. If the work budget or
-scratch runs out, the sorter retains or restores the dense names before
+Each worker uses a disjoint portion of the caller's free suffix-array
+slots. Workers join their group records in suffix order before ranking
+deferred groups. If the work budget or scratch runs out,
+the sorter retains or restores the dense names before
 recursing. The integer final scan builds one mask per 64 cached entries
 as it reaches them. The C implementation prepares masks ahead of time
 and selects a scan based on the number of sign changes.

@@ -201,6 +201,12 @@ pub const SUFFIX_GROUP_MARKER: SaSint = 1_i32 << (SUFFIX_GROUP_BIT - 1);
 pub const LIBSAIS_LOCAL_BUFFER_SIZE: usize = 2000;
 pub const LIBSAIS_PER_THREAD_CACHE_SIZE: usize = 49_152;
 
+// Integer induction passes each block from the parallel gather to a
+// single ordered scan and back to the workers. Smaller blocks reduce
+// the serial scan's working set. Final induction also reads masks.
+const PARTIAL_BLOCK_32S: usize = 24 * 1024;
+const FINAL_BLOCK_32S: usize = 12 * 1024;
+
 pub const LIBSAIS_FLAGS_NONE: SaSint = 0;
 pub const LIBSAIS_FLAGS_BWT: SaSint = 1;
 pub const LIBSAIS_FLAGS_GSA: SaSint = 2;
@@ -3845,7 +3851,7 @@ fn partial_sorting_scan_left_to_right_32s_6k_omp(
         .expect("threads must be non-negative")
         .max(1);
     let mut block_start = 0usize;
-    let block_span = threads_usize * LIBSAIS_PER_THREAD_CACHE_SIZE;
+    let block_span = threads_usize * PARTIAL_BLOCK_32S;
     let mut cache = vec![ThreadCache::default(); block_span];
     while block_start < left_suffixes_count {
         let mut block_end = block_start + block_span;
@@ -6485,9 +6491,9 @@ fn partial_sorting_scan_right_to_left_32s_6k_omp(
     let threads_usize = usize::try_from(threads)
         .expect("threads must be non-negative")
         .max(1);
-    let mut cache = vec![ThreadCache::default(); threads_usize * LIBSAIS_PER_THREAD_CACHE_SIZE];
+    let mut cache = vec![ThreadCache::default(); threads_usize * PARTIAL_BLOCK_32S];
     let mut block_start = scan_end - 1;
-    let block_span = FastSint::try_from(threads_usize * LIBSAIS_PER_THREAD_CACHE_SIZE)
+    let block_span = FastSint::try_from(threads_usize * PARTIAL_BLOCK_32S)
         .expect("block span must fit FastSint");
     while block_start >= scan_start {
         let mut block_end = block_start - block_span;
@@ -7149,6 +7155,51 @@ fn renumber_lms_suffixes_8u_omp(
     name
 }
 
+/// Compact the marks directly into their final ranges when they are
+/// disjoint from the source. Negative entries are unique ranks, positive
+/// entries are one-based names, and zeros are empty slots. In the byte
+/// sorter all names are marked negative and the second range is empty.
+fn pack_lms_names(marks: &[SaSint], output: &mut [SaSint], unique: usize, workers: usize) {
+    let stride = marks.len().div_ceil(workers);
+    let counts: Vec<_> = marks
+        .par_chunks(stride)
+        .map(|block| {
+            let negative = block.iter().filter(|&&value| value < 0).count();
+            let positive = if unique == output.len() {
+                0
+            } else {
+                block.iter().filter(|&&value| value > 0).count()
+            };
+            (negative, positive)
+        })
+        .collect();
+    let mut jobs = Vec::with_capacity(counts.len());
+    let (mut left, mut right) = output.split_at_mut(unique);
+    for (src, (negative, positive)) in marks.chunks(stride).zip(counts) {
+        let (a, l) = left.split_at_mut(negative);
+        let (b, r) = right.split_at_mut(positive);
+        left = l;
+        right = r;
+        jobs.push((src, a, b));
+    }
+    assert!(left.is_empty() && right.is_empty());
+    jobs.into_par_iter().for_each(|(src, a, b)| {
+        let (mut i, mut j) = (0, 0);
+        // Overwrite a tentative value until its sign matches the stream.
+        // Each stream may finish early, including empty worker ranges.
+        for &value in src {
+            if let Some(slot) = a.get_mut(i) {
+                *slot = value & SAINT_MAX;
+                i += usize::from(value < 0);
+            }
+            if let Some(slot) = b.get_mut(j) {
+                *slot = value.wrapping_sub(1);
+                j += usize::from(value > 0);
+            }
+        }
+    });
+}
+
 /// Internal helper: gather marked lms suffixes (OpenMP variant).
 fn gather_marked_lms_suffixes_omp(
     sa: &mut [SaSint],
@@ -7168,6 +7219,17 @@ fn gather_marked_lms_suffixes_omp(
     } else {
         1
     };
+    // With enough workspace we can compact straight to the final tail.
+    // Counting sign bits first avoids a serial copy of all worker results.
+    let half = n as usize / 2;
+    let end = n as usize + fs as usize;
+    let m_usize = m as usize;
+    if omp_num_threads > 1 && m_usize > 0 && end - m_usize >= m_usize + half {
+        let (prefix, output) = sa[..end].split_at_mut(end - m_usize);
+        let marks = &prefix[m_usize..m_usize + half];
+        pack_lms_names(marks, output, m_usize, omp_num_threads);
+        return;
+    }
     let omp_block_stride = ((n_fast >> 1) / omp_num_threads as FastSint) & !15;
 
     if omp_num_threads == 1 {
@@ -7321,22 +7383,35 @@ fn sort_lms_group(
     Some(())
 }
 
-/// Resolve sparse LMS ties as in upstream 2.12. Keep group records in
-/// the unused SA tail and use negative lengths for deferred groups.
-fn resolve_nonunique_lms_suffixes(
-    sa: &mut [SaSint],
-    n: SaSint,
-    m: SaSint,
-    names: SaSint,
-    marked: bool,
-) -> SaSint {
-    let ties = m - names;
-    if ties <= 0 || ties > (m >> 3) + (m >> 4) {
-        return names;
+/// Resolve complete groups independently. Split only between different names
+/// and keep records in suffix order for the deferred ranking pass.
+fn resolve_lms_groups(
+    suffixes: &mut [SaSint],
+    slots: &[SaSint],
+    scratch: &mut [SaSint],
+    base: usize,
+    threads: usize,
+) -> Option<(usize, usize, bool)> {
+    let count = suffixes.len();
+    if threads > 1 && count >= 131_072 {
+        let middle = count / 2;
+        let key = slots[lms_slot(suffixes[middle])] & SAINT_MAX;
+        let split =
+            middle + suffixes[middle..].partition_point(|&p| slots[lms_slot(p)] & SAINT_MAX == key);
+        if split < count {
+            let half = scratch.len() / 2;
+            let (left, right) = suffixes.split_at_mut(split);
+            let (a, b) = scratch.split_at_mut(half);
+            let (first, second) = rayon::join(
+                || resolve_lms_groups(left, slots, a, base, threads / 2),
+                || resolve_lms_groups(right, slots, b, base + split, threads - threads / 2),
+            );
+            let (l, lb, ld) = first?;
+            let (r, rb, rd) = second?;
+            scratch.copy_within(half..half + r, l);
+            return Some((l + r, lb + rb, ld || rd));
+        }
     }
-    let count = m as usize;
-    let (suffixes, tail) = sa[..n as usize].split_at_mut(count);
-    let (slots, scratch) = tail.split_at_mut(n as usize / 2);
     let mut used = 0;
     let mut budget = 4 * count;
     let mut deferred = false;
@@ -7353,7 +7428,7 @@ fn resolve_nonunique_lms_suffixes(
         let size = end - start;
         if size > 1 {
             if used + 2 > scratch.len() || budget == 0 {
-                return names;
+                return None;
             }
             let allowance = (16 * size).min(budget);
             let mut left = allowance;
@@ -7366,7 +7441,7 @@ fn resolve_nonunique_lms_suffixes(
             .is_some();
             budget -= allowance - left;
             deferred |= !resolved;
-            scratch[used] = start as SaSint;
+            scratch[used] = (base + start) as SaSint;
             scratch[used + 1] = if resolved {
                 size as SaSint
             } else {
@@ -7376,6 +7451,31 @@ fn resolve_nonunique_lms_suffixes(
         }
         start = end;
     }
+    Some((used, budget, deferred))
+}
+
+/// Resolve sparse LMS ties as in upstream 2.12. Keep group records in
+/// the unused SA tail and use negative lengths for deferred groups.
+fn resolve_nonunique_lms_suffixes(
+    sa: &mut [SaSint],
+    n: SaSint,
+    m: SaSint,
+    names: SaSint,
+    marked: bool,
+    threads: SaSint,
+) -> SaSint {
+    let ties = m - names;
+    if ties <= 0 || ties > (m >> 3) + (m >> 4) {
+        return names;
+    }
+    let count = m as usize;
+    let (suffixes, tail) = sa[..n as usize].split_at_mut(count);
+    let (slots, scratch) = tail.split_at_mut(n as usize / 2);
+    let Some((used, mut budget, deferred)) =
+        resolve_lms_groups(suffixes, slots, scratch, 0, threads as usize)
+    else {
+        return names;
+    };
     if !deferred {
         return m;
     }
@@ -7455,7 +7555,7 @@ fn renumber_and_gather_lms_suffixes_omp(
     clear_workspace(&mut sa[m_usize..m_usize + half_n], threads);
 
     let name = renumber_lms_suffixes_8u_omp(sa, m, threads, thread_state);
-    let name = resolve_nonunique_lms_suffixes(sa, n, m, name, true);
+    let name = resolve_nonunique_lms_suffixes(sa, n, m, name, true, threads);
     if name < m {
         gather_marked_lms_suffixes_omp(sa, n, m, fs, threads, thread_state);
     } else {
@@ -7819,7 +7919,7 @@ fn renumber_and_mark_distinct_lms_suffixes_32s_4k_omp(
     clear_workspace(&mut sa[m_usize..m_usize + half_n], threads);
 
     let name = renumber_distinct_lms_suffixes_32s_4k_omp(sa, m, threads, thread_state);
-    let name = resolve_nonunique_lms_suffixes(sa, n, m, name, false);
+    let name = resolve_nonunique_lms_suffixes(sa, n, m, name, false, threads);
     if name < m {
         mark_distinct_lms_suffixes_32s_omp(sa, n, m, threads);
     }
@@ -7957,7 +8057,7 @@ fn renumber_and_mark_distinct_lms_suffixes_32s_1k_omp(
         name += 1;
     }
 
-    let name = resolve_nonunique_lms_suffixes(sa, n, m, name - 1, false) + 1;
+    let name = resolve_nonunique_lms_suffixes(sa, n, m, name - 1, false, threads) + 1;
     if name <= m {
         mark_distinct_lms_suffixes_32s_omp(sa, n, m, threads);
     }
@@ -9485,10 +9585,10 @@ fn final_sorting_scan_left_to_right_32s_omp(
     let threads_usize = usize::try_from(threads)
         .expect("threads must be non-negative")
         .max(1);
-    let mut cache = vec![ThreadCache::default(); threads_usize * LIBSAIS_PER_THREAD_CACHE_SIZE];
+    let mut cache = vec![ThreadCache::default(); threads_usize * FINAL_BLOCK_32S];
     let mut block_start = 0usize;
     while block_start < n_usize {
-        let block_end = (block_start + threads_usize * LIBSAIS_PER_THREAD_CACHE_SIZE).min(n_usize);
+        let block_end = (block_start + threads_usize * FINAL_BLOCK_32S).min(n_usize);
         final_sorting_scan_left_to_right_32s_block_omp(
             t,
             sa,
@@ -10881,12 +10981,11 @@ fn final_sorting_scan_right_to_left_32s_omp(
     let threads_usize = usize::try_from(threads)
         .expect("threads must be non-negative")
         .max(1);
-    let mut cache = vec![ThreadCache::default(); threads_usize * LIBSAIS_PER_THREAD_CACHE_SIZE];
+    let mut cache = vec![ThreadCache::default(); threads_usize * FINAL_BLOCK_32S];
     let mut block_start = isize::try_from(n).expect("n must fit isize") - 1;
     while block_start >= 0 {
         let block_end = (block_start
-            - isize::try_from(threads_usize * LIBSAIS_PER_THREAD_CACHE_SIZE)
-                .expect("block span must fit isize"))
+            - isize::try_from(threads_usize * FINAL_BLOCK_32S).expect("block span must fit isize"))
         .max(-1);
         final_sorting_scan_right_to_left_32s_block_omp(
             t,
@@ -11231,41 +11330,26 @@ unsafe fn renumber_unique_and_nonunique_lms_suffixes_32s(
     f
 }
 
-/// Internal helper: compact unique and nonunique lms suffixes 32s.
-// SAFETY requirement: the caller owns the worker's output slots, and
-// any inputs outside those slots have no concurrent writer.
-unsafe fn compact_unique_and_nonunique_lms_suffixes_32s(
-    sa: &SyncMutPtr<'_, SaSint>,
-    m: SaSint,
-    pl: &mut FastSint,
-    pr: &mut FastSint,
-    omp_block_start: FastSint,
-    omp_block_size: FastSint,
-) {
-    if omp_block_size <= 0 {
-        return;
+/// The marks start at m and end no later than the end of SA. Reading
+/// backwards keeps the high output cursor at or above the source cursor.
+/// The low cursor writes entirely before the marks.
+fn compact_unique_and_nonunique_lms_suffixes_32s(
+    sa: &mut [SaSint],
+    m: usize,
+    half: usize,
+) -> (usize, usize) {
+    let mut l = m;
+    let mut r = sa.len();
+    for i in (m..m + half).rev() {
+        let p = sa[i];
+        if l > 0 {
+            sa[l - 1] = p & SAINT_MAX;
+            l -= usize::from(p < 0);
+        }
+        sa[r - 1] = p.wrapping_sub(1);
+        r -= usize::from(p > 0);
     }
-
-    let m_usize = usize::try_from(m).expect("m must be non-negative");
-    let start = usize::try_from(omp_block_start).expect("omp_block_start must be non-negative");
-    let size = usize::try_from(omp_block_size).expect("omp_block_size must be non-negative");
-
-    let source_start = m_usize + start;
-    let source = unsafe { sa.slice_mut(source_start..source_start + size) }.to_vec();
-    let mut l = usize::try_from(*pl - 1).expect("left position must be positive");
-    let mut r = usize::try_from(*pr - 1).expect("right position must be positive");
-
-    for &p in source.iter().rev() {
-        let pu = p as SaUint;
-        unsafe { sa.write(l, (pu & SAINT_MAX as SaUint) as SaSint) };
-        l = l.saturating_sub(usize::from((pu as SaSint) < 0));
-
-        unsafe { sa.write(r, pu.wrapping_sub(1) as SaSint) };
-        r = r.saturating_sub(usize::from((pu as SaSint) > 0));
-    }
-
-    *pl = l as FastSint + 1;
-    *pr = r as FastSint + 1;
+    (l, r)
 }
 
 /// Internal helper: count unique suffixes.
@@ -11418,112 +11502,19 @@ fn compact_unique_and_nonunique_lms_suffixes_32s_omp(
     fs: SaSint,
     f: SaSint,
     threads: SaSint,
-    thread_state: &mut [ThreadState],
 ) {
-    let half_n = (n as FastSint) >> 1;
-    if threads == 1 || n < 131_072 || m >= fs {
-        let mut l = m as FastSint;
-        let mut r = n as FastSint + fs as FastSint;
-        unsafe {
-            compact_unique_and_nonunique_lms_suffixes_32s(
-                &SyncMutPtr::new(sa),
-                m,
-                &mut l,
-                &mut r,
-                0,
-                half_n,
-            )
-        };
+    let half = n as usize / 2;
+    let m = m as usize;
+    let f = f as usize;
+    let sa = &mut sa[..n as usize + fs as usize];
+    let dst = sa.len() - m;
+    if threads > 1 && n >= 131_072 && dst >= m + half {
+        let (prefix, output) = sa.split_at_mut(dst);
+        pack_lms_names(&prefix[m..m + half], output, f, threads as usize);
     } else {
-        let threads_usize = usize::try_from(threads)
-            .expect("threads must be non-negative")
-            .max(1);
-        let half_n_usize = usize::try_from(half_n).expect("half_n must be non-negative");
-        let omp_num_threads = threads_usize.min(half_n_usize.max(1));
-        let omp_block_stride = (half_n_usize / omp_num_threads) & !15usize;
-
-        {
-            let sa_ptr = SyncMutPtr::new(sa);
-            run_rayon_with_threads(omp_num_threads, || {
-                thread_state[..omp_num_threads]
-                    .par_iter_mut()
-                    .enumerate()
-                    .for_each(|(omp_thread_num, state)| {
-                        let omp_block_start = omp_thread_num * omp_block_stride;
-                        let omp_block_size = if omp_thread_num + 1 < omp_num_threads {
-                            omp_block_stride
-                        } else {
-                            half_n_usize - omp_block_start
-                        };
-
-                        let mut position = m as FastSint
-                            + half_n
-                            + omp_block_start as FastSint
-                            + omp_block_size as FastSint;
-                        let mut count = m as FastSint
-                            + omp_block_start as FastSint
-                            + omp_block_size as FastSint;
-
-                        // SAFETY: per-thread disjoint sa block.
-                        let sa = &sa_ptr;
-                        unsafe {
-                            compact_unique_and_nonunique_lms_suffixes_32s(
-                                sa,
-                                m,
-                                &mut position,
-                                &mut count,
-                                omp_block_start as FastSint,
-                                omp_block_size as FastSint,
-                            )
-                        };
-                        state.position = position;
-                        state.count = count;
-                    });
-            });
-        }
-
-        let mut position = m as FastSint;
-        for t in (0..omp_num_threads).rev() {
-            let omp_block_end = if t + 1 < omp_num_threads {
-                omp_block_stride * (t + 1)
-            } else {
-                half_n_usize
-            };
-            let count =
-                m as FastSint + half_n + omp_block_end as FastSint - thread_state[t].position;
-            if count > 0 {
-                position -= count;
-                let dst = usize::try_from(position).expect("destination must be non-negative");
-                let src =
-                    usize::try_from(thread_state[t].position).expect("source must be non-negative");
-                let len = usize::try_from(count).expect("length must be non-negative");
-                sa.copy_within(src..src + len, dst);
-            }
-        }
-
-        let mut position = n as FastSint + fs as FastSint;
-        for t in (0..omp_num_threads).rev() {
-            let omp_block_end = if t + 1 < omp_num_threads {
-                omp_block_stride * (t + 1)
-            } else {
-                half_n_usize
-            };
-            let count = m as FastSint + omp_block_end as FastSint - thread_state[t].count;
-            if count > 0 {
-                position -= count;
-                let dst = usize::try_from(position).expect("destination must be non-negative");
-                let src =
-                    usize::try_from(thread_state[t].count).expect("source must be non-negative");
-                let len = usize::try_from(count).expect("length must be non-negative");
-                sa.copy_within(src..src + len, dst);
-            }
-        }
+        compact_unique_and_nonunique_lms_suffixes_32s(sa, m, half);
+        sa.copy_within(m - f..m, dst);
     }
-
-    let copy_dst = usize::try_from(n + fs - m).expect("copy destination must be non-negative");
-    let copy_src = usize::try_from(m - f).expect("copy source must be non-negative");
-    let copy_len = usize::try_from(f).expect("copy length must be non-negative");
-    sa.copy_within(copy_src..copy_src + copy_len, copy_dst);
 }
 
 /// Internal helper: compact lms suffixes 32s (OpenMP variant).
@@ -11537,7 +11528,7 @@ fn compact_lms_suffixes_32s_omp(
     thread_state: &mut [ThreadState],
 ) -> SaSint {
     let f = renumber_unique_and_nonunique_lms_suffixes_32s_omp(t, sa, m, threads, thread_state);
-    compact_unique_and_nonunique_lms_suffixes_32s_omp(sa, n, m, fs, f, threads, thread_state);
+    compact_unique_and_nonunique_lms_suffixes_32s_omp(sa, n, m, fs, f, threads);
     f
 }
 
@@ -11993,6 +11984,7 @@ fn libsais_main_32s_recursion(
 ) -> SaSint {
     // A wide reduced alphabet leaves very few suffixes per bucket.
     // Avoid the scatter caches and per-worker histograms at this depth.
+    let naming_threads = threads;
     let threads = if k > 0 && n / k < 8 { 1 } else { threads };
 
     // Keep a single raw-pointer provenance for the shared local buffer across
@@ -12118,11 +12110,11 @@ fn libsais_main_32s_recursion(
                         sa,
                         n,
                         m,
-                        threads,
+                        naming_threads,
                         thread_state,
                     )
                 } else {
-                    renumber_and_gather_lms_suffixes_omp(sa, n, m, fs, threads, thread_state)
+                    renumber_and_gather_lms_suffixes_omp(sa, n, m, fs, naming_threads, thread_state)
                 }
             };
 
@@ -19421,6 +19413,63 @@ mod tests {
     }
 
     #[test]
+    fn parallel_sparse_ties_keep_boundary_groups_together() {
+        let count = 262_144;
+        let mut sa = vec![0; 4 * count];
+        for i in 0..count {
+            sa[i] = (2 * i) as SaSint;
+            sa[count + i] = (i as SaSint + 1) | SAINT_MIN;
+        }
+        // Each run extends past a split point. Its suffixes have a long
+        // common prefix and require the deferred pass in both halves.
+        for start in [count / 4 - 9, count / 2 - 9, 3 * count / 4 - 9] {
+            sa[count + start..count + start + 24].fill(start as SaSint + 1);
+            sa[start..start + 24].reverse();
+        }
+        let mut serial = sa.clone();
+        let m = count as SaSint;
+        for (array, threads) in [(&mut serial, 1), (&mut sa, 4)] {
+            assert_eq!(
+                resolve_nonunique_lms_suffixes(array, 4 * m, m, m - 69, false, threads),
+                m
+            );
+            assert!(array[..count]
+                .iter()
+                .enumerate()
+                .all(|(i, &p)| p == (2 * i) as SaSint));
+        }
+        assert_eq!(sa[..count], serial[..count]);
+    }
+
+    #[test]
+    fn gather_marked_into_disjoint_tail_preserves_empty_blocks_and_guards() {
+        let n = 131_075usize;
+        let m = 777usize;
+        let fs = 4096usize;
+        let mut sa = vec![123; n + fs + 8];
+        for i in 0..m {
+            sa[m + 2 * i] = i as SaSint | SAINT_MIN;
+        }
+        let before = sa.clone();
+        let mut state = alloc_thread_state(4).unwrap();
+        gather_marked_lms_suffixes_omp(
+            &mut sa,
+            n as SaSint,
+            m as SaSint,
+            fs as SaSint,
+            4,
+            &mut state,
+        );
+        let start = n + fs - m;
+        assert_eq!(sa[..start], before[..start]);
+        assert_eq!(sa[n + fs..], before[n + fs..]);
+        assert!(sa[start..n + fs]
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| v == i as SaSint));
+    }
+
+    #[test]
     fn sparse_ties_resolve_pairs_and_groups_in_suffix_order() {
         for marked in [false, true] {
             let mut sa = vec![0; 128];
@@ -19442,7 +19491,7 @@ mod tests {
                 };
             }
             assert_eq!(
-                resolve_nonunique_lms_suffixes(&mut sa, 128, 32, 29, marked),
+                resolve_nonunique_lms_suffixes(&mut sa, 128, 32, 29, marked, 1),
                 32
             );
             assert_eq!(&sa[..8], &[6, 0, 12, 8, 2, 14, 10, 4]);
@@ -19467,7 +19516,7 @@ mod tests {
             sa[128 + i] = (i as SaSint - 17) | SAINT_MIN;
         }
         assert_eq!(
-            resolve_nonunique_lms_suffixes(&mut sa, 512, 128, 110, false),
+            resolve_nonunique_lms_suffixes(&mut sa, 512, 128, 110, false, 1),
             128
         );
         for i in 0..18 {
@@ -19493,7 +19542,7 @@ mod tests {
             }
             let original = sa.clone();
             assert_eq!(
-                resolve_nonunique_lms_suffixes(&mut sa, 68, 32, 30, marked),
+                resolve_nonunique_lms_suffixes(&mut sa, 68, 32, 30, marked, 1),
                 30
             );
             assert_eq!(sa[..66], original[..66]);
@@ -20679,25 +20728,11 @@ mod tests {
 
     #[test]
     fn compact_unique_and_nonunique_lms_suffixes_32s_splits_unique_and_nonunique_ranges() {
-        let mut sa = vec![0, 0, 0, 0, SAINT_MIN, 4];
-        let mut l = 2;
-        let mut r = 6;
-
-        unsafe {
-            compact_unique_and_nonunique_lms_suffixes_32s(
-                &SyncMutPtr::new(&mut sa),
-                2,
-                &mut l,
-                &mut r,
-                0,
-                2,
-            )
-        };
-
-        assert_eq!(l, 2);
-        assert_eq!(r, 6);
-        assert_eq!(sa[2], 0);
-        assert_eq!(sa[3] & SAINT_MAX, 0);
+        let mut sa = vec![0, 0, SAINT_MIN | 7, 4];
+        let (l, r) = compact_unique_and_nonunique_lms_suffixes_32s(&mut sa, 2, 2);
+        assert_eq!((l, r), (1, 3));
+        assert_eq!(sa[l], 7);
+        assert_eq!(sa[r], 3);
     }
 
     #[test]
@@ -20711,6 +20746,47 @@ mod tests {
         assert_eq!(f, 1);
         assert_eq!(sa[2] & SAINT_MAX, 0);
         assert_eq!(sa[5], 3);
+    }
+
+    #[test]
+    fn compaction_matches_filtered_names_at_the_overlap_boundary() {
+        let n = 131_075usize;
+        let half = n / 2;
+        let m = 50_000usize;
+        let disjoint = 2 * m + half - n;
+        for f in [0, 1, m / 3, m - 1, m] {
+            let mut marks = vec![0; half];
+            for i in 0..m {
+                marks[i * half / m] = if i < f {
+                    i as SaSint | SAINT_MIN
+                } else {
+                    i as SaSint + 1
+                };
+            }
+            // Mix the two streams and empty slots, keeping the expected
+            // output independent of the compaction implementation.
+            marks.rotate_left(half / 3);
+            let mut expected: Vec<_> = marks
+                .iter()
+                .filter(|&&x| x < 0)
+                .map(|&x| x & SAINT_MAX)
+                .collect();
+            expected.extend(marks.iter().filter(|&&x| x > 0).map(|&x| x - 1));
+            for fs in [0, disjoint - 1, disjoint, disjoint + 1] {
+                let mut sa = vec![-77; n + fs + 8];
+                sa[m..m + half].copy_from_slice(&marks);
+                compact_unique_and_nonunique_lms_suffixes_32s_omp(
+                    &mut sa,
+                    n as SaSint,
+                    m as SaSint,
+                    fs as SaSint,
+                    f as SaSint,
+                    3,
+                );
+                assert_eq!(&sa[n + fs - m..n + fs], &expected);
+                assert_eq!(&sa[n + fs..], &[-77; 8]);
+            }
+        }
     }
 
     #[test]
@@ -20734,8 +20810,6 @@ mod tests {
 
         let mut single = sa.clone();
         let mut threaded = sa;
-        let mut single_state = alloc_thread_state(1).unwrap();
-        let mut threaded_state = alloc_thread_state(4).unwrap();
         compact_unique_and_nonunique_lms_suffixes_32s_omp(
             &mut single,
             n as SaSint,
@@ -20743,7 +20817,6 @@ mod tests {
             fs as SaSint,
             f as SaSint,
             1,
-            &mut single_state,
         );
         compact_unique_and_nonunique_lms_suffixes_32s_omp(
             &mut threaded,
@@ -20752,13 +20825,12 @@ mod tests {
             fs as SaSint,
             f as SaSint,
             4,
-            &mut threaded_state,
         );
 
         let unique_dst = n + fs - m;
         assert_eq!(
-            &threaded[unique_dst..unique_dst + f],
-            &single[unique_dst..unique_dst + f]
+            &threaded[unique_dst..unique_dst + m],
+            &single[unique_dst..unique_dst + m]
         );
     }
 
